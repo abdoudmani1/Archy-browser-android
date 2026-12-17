@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Archy Browser</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_reload">Reload page</string>
+    <string name="cd_stop">Stop loading</string>
+    <string name="cd_ad_shield">Ad-Shield status</string>
+    <string name="cd_extensions">Extensions</string>
+    <string name="cd_tab_switcher">Open tab switcher</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="cd_clear_address">Clear address</string>
+    <string name="cd_delete_item">Delete item</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="address_placeholder">Search or enter URL / archy://</string>
+    <string name="start_subtitle">Minimalist, fast, and shielded</string>
+    <string name="new_tab">+ New Tab</string>
+    <string name="remove_tab_for_ram">Remove tab for less RAM</string>
+    <string name="clear_all">Clear All</string>
+</resources>

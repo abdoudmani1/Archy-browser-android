@@ -1,0 +1,612 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
+    "https://api.github.com/repos/archy-browser/archy-browser/releases/latest";
+pub const DEFAULT_RAM_CAP_MB: u64 = 1600;
+pub const DEFAULT_BARE_MIN_TAB_MB: u64 = 300;
+pub const UA_FIREFOX_LINUX: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+pub const UA_CHROME_LINUX: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct InstalledExtension {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub version: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub icon_data_uri: String,
+    pub options_file: Option<PathBuf>,
+    pub popup_rel_path: Option<String>,
+    pub options_rel_path: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct HistoryEntry {
+    pub title: String,
+    pub url: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct DownloadRecord {
+    pub filename: String,
+    pub path: PathBuf,
+    pub size_text: String,
+    pub speed_text: String,
+    pub status: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct LiveRamTelemetry {
+    pub browser_total_mb: u64,
+    pub ui_process_mb: u64,
+    pub webkit_engines_mb: u64,
+    pub process_count: usize,
+    pub sys_used_mb: u64,
+    pub sys_total_mb: u64,
+}
+
+#[derive(Clone)]
+pub struct BrowserState {
+    pub detected_ram_gb: u64,
+    pub active_profile_gb: u64,
+    pub ram_cap_mb: u64,
+    pub bare_min_tab_mb: u64,
+    pub open_tab_count: u64,
+    pub total_ads_blocked: u64,
+    pub page_ads_blocked: u64,
+    pub search_engine: String,
+    pub user_agent_mode: String,
+    pub default_zoom_percent: u32,
+    pub zoom_text_only: bool,
+    pub enable_js: bool,
+    pub enable_webgl: bool,
+    pub enable_smooth_scroll: bool,
+    pub enable_webaudio: bool,
+    pub enable_devtools: bool,
+    pub autoplay_requires_gesture: bool,
+    pub block_third_party_cookies: bool,
+    pub ext_adblock: bool,
+    pub ext_dark_mode: bool,
+    pub block_cookie_walls: bool,
+    pub whitelisted_hosts: HashSet<String>,
+    pub config_file: PathBuf,
+    pub extensions_dir: PathBuf,
+    pub downloads_dir: PathBuf,
+    pub last_installed_dir: PathBuf,
+    pub cookie_file: PathBuf,
+    pub bookmarks_file: PathBuf,
+    pub history_file: PathBuf,
+    pub downloads_file: PathBuf,
+    pub logo_data_uri: String,
+    pub bookmarks_cache: Vec<(String, String)>,
+    pub history_cache: Vec<HistoryEntry>,
+    pub downloads_history: Vec<DownloadRecord>,
+    pub installed_extensions: Vec<InstalledExtension>,
+    pub disabled_extensions: HashSet<String>,
+    pub cached_doc_start_js: String,
+    pub cached_user_css: String,
+    pub cached_injection_uri: Option<String>,
+    pub suspended_tabs: HashMap<u32, String>,
+    pub store_status_msg: Option<String>,
+    pub ext_server_port: u16,
+    pub update_manifest_url: String,
+    pub auto_check_updates: bool,
+    pub latest_remote_version: Option<String>,
+    pub update_download_url: Option<String>,
+    pub update_status_text: String,
+    pub update_available: bool,
+    pub last_checkin_ts: u64,
+    pub closed_tabs: Vec<String>,
+}
+
+pub fn write_atomic(path: &Path, content: &str) {
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    } else {
+        let _ = fs::write(path, content);
+    }
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn extract_domain(url: &str) -> String {
+    if url.starts_with("archy://") {
+        return url.to_string();
+    }
+    let without_proto = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = without_proto
+        .split('/')
+        .next()
+        .unwrap_or("google.com")
+        .trim_start_matches("www.");
+    if host.is_empty() || host == "about:blank" || host.starts_with("file:") {
+        "archy://start".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if s == "~" {
+            if let Ok(home) = env::var("HOME") {
+                return PathBuf::from(home);
+            }
+        } else if let Some(rest) = s.strip_prefix("~/") {
+            if let Ok(home) = env::var("HOME") {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn badge_btn(active: bool, cmd: &str, on_text: &str, off_text: &str) -> String {
+    let (bg, fg, label) = if active {
+        ("#a6e3a1", "#11111b", on_text)
+    } else {
+        ("#313244", "#cdd6f4", off_text)
+    };
+    format!(
+        r##"<button onclick="document.title='ARCHY_CMD:{}'" style="-webkit-appearance:none;appearance:none;background:{};color:{};border:none;padding:8px 14px;border-radius:8px;font-weight:bold;cursor:pointer;">{}</button>"##,
+        cmd, bg, fg, label
+    )
+}
+
+pub fn parse_semver_tuple(ver: &str) -> (u64, u64, u64) {
+    let clean = ver.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or("0.0.0");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+pub fn is_newer_version(remote: &str, current: &str) -> bool {
+    parse_semver_tuple(remote) > parse_semver_tuple(current)
+}
+
+fn extract_appimage_download_url(json: &str) -> Option<String> {
+    for key in ["download_url", "appimage_url"] {
+        if let Some(u) = crate::extensions::extract_json_string_field(json, key) {
+            if u.starts_with("http://") || u.starts_with("https://") {
+                return Some(u);
+            }
+        }
+    }
+    let mut slice = json;
+    while let Some(u) = crate::extensions::extract_json_string_field(slice, "browser_download_url") {
+        if u.to_ascii_lowercase().ends_with(".appimage") {
+            return Some(u);
+        }
+        if let Some(idx) = slice.find(&u) {
+            slice = &slice[idx + u.len()..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+pub fn check_for_browser_update(manifest_url: &str) -> Result<(String, Option<String>, String), String> {
+    let url = manifest_url.trim();
+    if url.is_empty() {
+        return Err("Update manifest URL is empty.".to_string());
+    }
+
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            &format!("ArchyBrowser/{}", APP_VERSION),
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run curl: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Could not reach update server ({}).",
+            stderr.trim().lines().next().unwrap_or("network error")
+        ));
+    }
+
+    let body = String::from_utf8_lossy(&output.stdout).to_string();
+    let remote_ver = crate::extensions::extract_json_string_field(&body, "tag_name")
+        .or_else(|| crate::extensions::extract_json_string_field(&body, "version"))
+        .ok_or_else(|| "Update manifest is missing 'version' or 'tag_name'.".to_string())?;
+
+    let clean_remote = remote_ver.trim().trim_start_matches(['v', 'V']).to_string();
+    let dl_url = extract_appimage_download_url(&body);
+    let notes = crate::extensions::extract_json_string_field(&body, "notes")
+        .or_else(|| crate::extensions::extract_json_string_field(&body, "body"))
+        .unwrap_or_default();
+
+    Ok((clean_remote, dl_url, notes))
+}
+
+pub fn perform_self_update_install(
+    download_url: &str,
+    downloads_dir: &PathBuf,
+) -> Result<String, String> {
+    let _ = fs::create_dir_all(downloads_dir);
+    let tmp_file = downloads_dir.join(".archy-update-download.AppImage.tmp");
+    let _ = fs::remove_file(&tmp_file);
+
+    let status = Command::new("curl")
+        .args([
+            "-fSL",
+            "--connect-timeout",
+            "10",
+            "-A",
+            &format!("ArchyBrowser/{}", APP_VERSION),
+            download_url,
+            "-o",
+        ])
+        .arg(&tmp_file)
+        .status()
+        .map_err(|e| format!("Download failed to start: {}", e))?;
+
+    if !status.success() || !tmp_file.is_file() {
+        let _ = fs::remove_file(&tmp_file);
+        return Err("Failed to download the update package.".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&tmp_file) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&tmp_file, perms);
+        }
+    }
+
+    if let Ok(appimage_env) = env::var("APPIMAGE") {
+        let appimage_path = PathBuf::from(&appimage_env);
+        if appimage_path.is_file() {
+            let backup = PathBuf::from(format!("{}.bak", appimage_env));
+            let _ = fs::remove_file(&backup);
+            if fs::rename(&appimage_path, &backup).is_ok() {
+                if fs::rename(&tmp_file, &appimage_path).is_ok() {
+                    let _ = fs::remove_file(&backup);
+                    return Ok(format!(
+                        "Updated AppImage in-place at {}! Click 'Restart Archy Now' to launch the new version.",
+                        appimage_path.display()
+                    ));
+                } else {
+                    let _ = fs::rename(&backup, &appimage_path);
+                }
+            }
+        }
+    }
+
+    let final_dest = downloads_dir.join("Archy-x86_64-latest.AppImage");
+    let _ = fs::remove_file(&final_dest);
+    fs::rename(&tmp_file, &final_dest)
+        .map_err(|e| format!("Failed to move update into Downloads: {}", e))?;
+
+    Ok(format!(
+        "Downloaded latest release to {}! Close Archy and run it (or click Restart).",
+        final_dest.display()
+    ))
+}
+
+impl BrowserState {
+    pub fn save_config(&self) {
+        let disabled_csv: Vec<String> = self.disabled_extensions.iter().cloned().collect();
+        let whitelist_csv: Vec<String> = self.whitelisted_hosts.iter().cloned().collect();
+        let data = format!(
+            "active_profile_gb={}\nram_cap_mb={}\nbare_min_tab_mb={}\ndownloads_dir={}\nextensions_dir={}\nsearch_engine={}\ndefault_zoom_percent={}\next_adblock={}\next_dark_mode={}\nblock_cookie_walls={}\ndisabled_extensions={}\nwhitelisted_hosts={}\ntotal_ads_blocked={}\nupdate_manifest_url={}\nauto_check_updates={}\nlast_checkin_ts={}\n",
+            self.active_profile_gb,
+            self.ram_cap_mb,
+            self.bare_min_tab_mb,
+            self.downloads_dir.display(),
+            self.extensions_dir.display(),
+            self.search_engine,
+            self.default_zoom_percent,
+            self.ext_adblock,
+            self.ext_dark_mode,
+            self.block_cookie_walls,
+            disabled_csv.join(","),
+            whitelist_csv.join(","),
+            self.total_ads_blocked,
+            self.update_manifest_url,
+            self.auto_check_updates,
+            self.last_checkin_ts
+        );
+        write_atomic(&self.config_file, &data);
+    }
+
+    pub fn load_config(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.config_file) {
+            for line in content.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let val = v.trim();
+                    match k.trim() {
+                        "active_profile_gb" => {
+                            if let Ok(n) = val.parse::<u64>() {
+                                self.active_profile_gb = n;
+                            }
+                        }
+                        "ram_cap_mb" => {
+                            if let Ok(n) = val.parse::<u64>() {
+                                self.ram_cap_mb = n.clamp(512, 16384);
+                            }
+                        }
+                        "bare_min_tab_mb" => {
+                            if let Ok(n) = val.parse::<u64>() {
+                                self.bare_min_tab_mb = n.clamp(150, 4096);
+                            }
+                        }
+                        "downloads_dir" => {
+                            if !val.is_empty() {
+                                let p = PathBuf::from(val);
+                                let _ = fs::create_dir_all(&p);
+                                self.downloads_dir = p.clone();
+                                self.last_installed_dir = p;
+                            }
+                        }
+                        "extensions_dir" => {
+                            if !val.is_empty() {
+                                let p = PathBuf::from(val);
+                                let _ = fs::create_dir_all(&p);
+                                self.extensions_dir = p;
+                            }
+                        }
+                        "search_engine" => self.search_engine = val.to_string(),
+                        "default_zoom_percent" => {
+                            if let Ok(n) = val.parse::<u32>() {
+                                self.default_zoom_percent = n.clamp(50, 300);
+                            }
+                        }
+                        "ext_adblock" => self.ext_adblock = val == "true",
+                        "ext_dark_mode" => self.ext_dark_mode = val == "true",
+                        "block_cookie_walls" => self.block_cookie_walls = val == "true",
+                        "disabled_extensions" => {
+                            self.disabled_extensions = val
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                        }
+                        "whitelisted_hosts" => {
+                            self.whitelisted_hosts = val
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                        }
+                        "total_ads_blocked" => {
+                            if let Ok(n) = val.parse::<u64>() {
+                                self.total_ads_blocked = n;
+                            }
+                        }
+                        "update_manifest_url" => {
+                            if !val.is_empty() {
+                                self.update_manifest_url = val.to_string();
+                            }
+                        }
+                        "auto_check_updates" => self.auto_check_updates = val == "true",
+                        "last_checkin_ts" => {
+                            if let Ok(n) = val.parse::<u64>() {
+                                self.last_checkin_ts = n;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn save_downloads_to_disk(&self) {
+        let lines: Vec<String> = self
+            .downloads_history
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    d.filename.replace('|', "_"),
+                    d.path.display(),
+                    d.size_text.replace('|', "_"),
+                    d.speed_text.replace('|', "_"),
+                    d.status.replace('|', "_")
+                )
+            })
+            .collect();
+        write_atomic(&self.downloads_file, &lines.join("\n"));
+    }
+
+    pub fn add_bookmark(&mut self, title: &str, url: &str) {
+        if url.starts_with("archy://") || url.starts_with("javascript:") || url.is_empty() {
+            return;
+        }
+        if !self.bookmarks_cache.iter().any(|(_, u)| u == url) {
+            let clean_title = if title.trim().is_empty() {
+                extract_domain(url)
+            } else {
+                title.trim().replace('|', "-")
+            };
+            self.bookmarks_cache.push((clean_title, url.to_string()));
+            let serialized: Vec<String> = self
+                .bookmarks_cache
+                .iter()
+                .map(|(t, u)| format!("{}|{}", t, u))
+                .collect();
+            write_atomic(&self.bookmarks_file, &serialized.join("\n"));
+        }
+    }
+
+    pub fn save_history_to_disk(&self) {
+        let lines: Vec<String> = self
+            .history_cache
+            .iter()
+            .map(|h| format!("{}|{}|{}", h.timestamp_ms, h.title.replace('|', "-"), h.url))
+            .collect();
+        write_atomic(&self.history_file, &lines.join("\n"));
+    }
+
+    pub fn record_history(&mut self, title: &str, url: &str) {
+        if url.starts_with("archy://")
+            || url.starts_with("http://127.0.0.1:")
+            || url.starts_with("javascript:")
+            || url.starts_with("file://")
+            || url.starts_with("about:")
+            || url.starts_with("data:")
+            || url.is_empty()
+        {
+            return;
+        }
+        let clean_title = if title.trim().is_empty() || title.starts_with("ARCHY_CMD:") {
+            extract_domain(url)
+        } else {
+            title.trim().replace('|', "-")
+        };
+
+        self.history_cache.retain(|h| h.url != url);
+        self.history_cache.push(HistoryEntry {
+            title: clean_title,
+            url: url.to_string(),
+            timestamp_ms: now_unix_ms(),
+        });
+
+        if self.history_cache.len() > 60 {
+            let excess = self.history_cache.len() - 60;
+            self.history_cache.drain(0..excess);
+        }
+        self.save_history_to_disk();
+    }
+
+    pub fn remove_history_url(&mut self, target_url: &str) {
+        self.history_cache.retain(|h| h.url != target_url);
+        self.save_history_to_disk();
+    }
+}
+
+pub fn load_initial_bookmarks(path: &PathBuf) -> Vec<(String, String)> {
+    if let Ok(content) = fs::read_to_string(path) {
+        content
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.trim().splitn(2, '|');
+                let t = parts.next()?.to_string();
+                let u = parts.next()?.to_string();
+                Some((t, u))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn load_initial_history(path: &PathBuf) -> Vec<HistoryEntry> {
+    let mut list: Vec<HistoryEntry> = Vec::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(3, '|').collect();
+            let (ts, title, url) = if parts.len() == 3 {
+                (
+                    parts[0].parse::<u64>().unwrap_or_else(|_| now_unix_ms()),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                )
+            } else {
+                (now_unix_ms(), extract_domain(line), line.to_string())
+            };
+            list.retain(|h| h.url != url);
+            list.push(HistoryEntry {
+                title,
+                url,
+                timestamp_ms: ts,
+            });
+        }
+    }
+    list
+}
+
+pub fn load_initial_downloads(path: &PathBuf) -> Vec<DownloadRecord> {
+    let mut list = Vec::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            if parts.len() == 5 {
+                list.push(DownloadRecord {
+                    filename: parts[0].to_string(),
+                    path: PathBuf::from(parts[1]),
+                    size_text: parts[2].to_string(),
+                    speed_text: parts[3].to_string(),
+                    status: parts[4].to_string(),
+                });
+            }
+        }
+    }
+    list
+}

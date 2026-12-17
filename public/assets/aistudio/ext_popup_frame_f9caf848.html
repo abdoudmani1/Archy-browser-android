@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+    * { box-sizing: border-box; }
+    html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #1e1e2e !important;
+        color: #cdd6f4 !important;
+        font-family: system-ui, -apple-system, sans-serif;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    .chrome-ext-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 10px;
+        background-color: #181825;
+        border-bottom: 1px solid #313244;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .back-btn, .icon-btn {
+        background-color: #313244;
+        color: #cdd6f4;
+        border: 1px solid #45475a;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-weight: 700;
+        font-size: 0.78rem;
+        cursor: pointer;
+    }
+    .back-btn:hover, .icon-btn:hover { background-color: #45475a; }
+    .brand {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+    }
+    .brand img {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        object-fit: contain;
+    }
+    .brand-name {
+        font-weight: 700;
+        font-size: 0.85rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .iframe-wrap {
+        flex: 1;
+        width: 100%;
+        background-color: #181825;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    iframe {
+        border: none;
+        width: 100%;
+        height: 100%;
+        flex: 1;
+        background-color: #181825 !important;
+        display: block;
+    }
+</style>
+</head>
+<body>
+    <div class="chrome-ext-bar">
+        <button class="back-btn" onclick="document.title='ARCHY_POP:back_list'">&larr; All</button>
+        <div class="brand">
+            <img src="{{ICON}}" alt="">
+            <span class="brand-name">{{NAME}}</span>
+        </div>
+        {{OPT_BTN}}
+        <button class="icon-btn" title="Enable / Disable" onclick="document.title='ARCHY_POP:toggle_ext_enabled:{{ID}}'">{{TOGGLE_ICON}}</button>
+    </div>
+    <div class="iframe-wrap">
+        <iframe id="ext-frame" src="{{POPUP_URL}}"></iframe>
+    </div>
+    <script>
+        const frame = document.getElementById('ext-frame');
+        frame.addEventListener('load', function() {
+            try {
+                const doc = frame.contentDocument;
+                if (!doc) return;
+                const style = doc.createElement('style');
+                style.textContent = `
+                    html, body {
+                        background-color: #181825 !important;
+                        color: #cdd6f4 !important;
+                        margin: 0 !important;
+                        padding: 6px !important;
+                        font-family: system-ui, -apple-system, sans-serif !important;
+                    }
+                    ul, ol, nav, section, header, footer, div, li {
+                        background-color: transparent !important;
+                        color: #cdd6f4 !important;
+                        border-color: #313244 !important;
+                    }
+                    ul {
+                        list-style: none !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                    }
+                    li, button, a, [role="menuitem"] {
+                        padding: 8px 10px !important;
+                        border-radius: 8px !important;
+                        cursor: pointer !important;
+                        display: block !important;
+                        width: 100% !important;
+                        transition: background-color 0.12s !important;
+                    }
+                    li:hover, button:hover, a:hover, [role="menuitem"]:hover {
+                        background-color: #313244 !important;
+                    }
+                `;
+                (doc.head || doc.documentElement).appendChild(style);
+
+                setTimeout(function() {
+                    const contentH = Math.min(480, Math.max(140, (doc.body ? doc.body.scrollHeight : 180) + 52));
+                    document.title = 'ARCHY_POP:resize:' + contentH;
+                }, 40);
+            } catch (e) {}
+        });
+    </script>
+</body>
+</html>

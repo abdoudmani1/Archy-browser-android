@@ -1,0 +1,408 @@
+mod downloads;
+mod extensions;
+mod ram;
+mod state;
+mod tabs;
+
+use gtk::gdk::Screen;
+use gtk::glib::{timeout_add_local, ControlFlow};
+use gtk::prelude::*;
+use gtk::{
+    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Notebook, Orientation,
+    ReliefStyle, StyleContext,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+use webkit2gtk::{
+    CookieManagerExt, CookiePersistentStorage, Settings, WebContext, WebContextExt, WebView,
+    WebViewExt,
+};
+
+use downloads::{attach_download_manager, GTK_CHROME_DOWNLOAD_CSS};
+use extensions::{load_archy_logo_data_uri, start_local_extension_server};
+use ram::{
+    apply_state_to_engine, detect_total_ram_gb, enforce_tab_and_ram_limits,
+    measure_live_ram_telemetry, restore_tab_if_suspended, suspend_background_tabs,
+};
+use state::{
+    load_initial_bookmarks, load_initial_downloads, load_initial_history, now_unix_ms,
+    BrowserState, APP_VERSION, DEFAULT_BARE_MIN_TAB_MB, DEFAULT_RAM_CAP_MB,
+    DEFAULT_UPDATE_MANIFEST_URL,
+};
+use tabs::{create_tab, generate_settings_html};
+
+/// Privileged `ARCHY_CMD:` actions are accepted only from internal `archy://` views
+/// or Archy's own `http://127.0.0.1:<ext_server_port>/ext/` extension pages.
+pub fn is_privileged_archy_origin(uri: &str, ext_server_port: u16) -> bool {
+    if uri.starts_with("archy://") {
+        return true;
+    }
+    if ext_server_port > 0 {
+        let ext_prefix = format!("http://127.0.0.1:{}/ext/", ext_server_port);
+        if uri.starts_with(&ext_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_ui(app: &Application) {
+    if let Some(screen) = Screen::default() {
+        let provider = CssProvider::new();
+        let _ = provider.load_from_data(GTK_CHROME_DOWNLOAD_CSS.as_bytes());
+        StyleContext::add_provider_for_screen(
+            &screen,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    let ram_gb = detect_total_ram_gb();
+
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let data_dir = PathBuf::from(format!("{}/.local/share/archy-browser", home));
+    let config_dir = PathBuf::from(format!("{}/.config/archy-browser", home));
+    let extensions_dir = config_dir.join("extensions");
+    let downloads_dir = PathBuf::from(format!("{}/Downloads", home));
+    let config_file = config_dir.join("config.txt");
+
+    let ext_storage_dir = data_dir.join("ext_storage");
+    let _ = fs::create_dir_all(&data_dir);
+    let _ = fs::create_dir_all(&extensions_dir);
+    let _ = fs::create_dir_all(&downloads_dir);
+    let _ = fs::create_dir_all(&ext_storage_dir);
+
+    let ext_server_port = start_local_extension_server(extensions_dir.clone(), ext_storage_dir);
+
+    let cookie_file = data_dir.join("cookies.sqlite");
+    let bookmarks_file = data_dir.join("bookmarks.txt");
+    let history_file = data_dir.join("history.txt");
+    let downloads_file = data_dir.join("downloads.txt");
+
+    let bookmarks_cache = load_initial_bookmarks(&bookmarks_file);
+    let history_cache = load_initial_history(&history_file);
+    let downloads_history = load_initial_downloads(&downloads_file);
+    let logo_data_uri = load_archy_logo_data_uri();
+
+    let mut initial_state = BrowserState {
+        detected_ram_gb: ram_gb,
+        active_profile_gb: ram_gb,
+        ram_cap_mb: DEFAULT_RAM_CAP_MB,
+        bare_min_tab_mb: DEFAULT_BARE_MIN_TAB_MB,
+        open_tab_count: 1,
+        total_ads_blocked: 1398,
+        page_ads_blocked: 0,
+        search_engine: "google".to_string(),
+        user_agent_mode: "default".to_string(),
+        default_zoom_percent: 100,
+        zoom_text_only: false,
+        enable_js: true,
+        enable_webgl: true,
+        enable_smooth_scroll: true,
+        enable_webaudio: true,
+        enable_devtools: false,
+        autoplay_requires_gesture: ram_gb <= 4,
+        block_third_party_cookies: false,
+        ext_adblock: true,
+        ext_dark_mode: false,
+        block_cookie_walls: true,
+        whitelisted_hosts: HashSet::new(),
+        config_file,
+        extensions_dir,
+        last_installed_dir: downloads_dir.clone(),
+        downloads_dir,
+        cookie_file,
+        bookmarks_file,
+        history_file,
+        downloads_file,
+        logo_data_uri,
+        bookmarks_cache,
+        history_cache,
+        downloads_history,
+        installed_extensions: Vec::new(),
+        disabled_extensions: HashSet::new(),
+        cached_doc_start_js: String::new(),
+        cached_user_css: String::new(),
+        cached_injection_uri: None,
+        suspended_tabs: HashMap::new(),
+        store_status_msg: None,
+        ext_server_port,
+        update_manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_string(),
+        auto_check_updates: true,
+        latest_remote_version: None,
+        update_download_url: None,
+        update_status_text: format!("Running Archy Browser v{} (Ready to check)", APP_VERSION),
+        update_available: false,
+        last_checkin_ts: 0,
+        closed_tabs: Vec::new(),
+    };
+    initial_state.load_config();
+    initial_state.rebuild_extension_cache();
+
+    let state = Rc::new(RefCell::new(initial_state));
+    let is_fullscreen = Rc::new(Cell::new(false));
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Archy Browser")
+        .default_width(1280)
+        .default_height(720)
+        .build();
+
+    let root_box = GtkBox::new(Orientation::Vertical, 0);
+
+    let notebook = Notebook::new();
+    notebook.set_scrollable(true);
+    notebook.set_vexpand(true);
+
+    let new_tab_btn = Button::with_label("+");
+    new_tab_btn.set_relief(ReliefStyle::None);
+    notebook.set_action_widget(&new_tab_btn, gtk::PackType::End);
+    new_tab_btn.show();
+
+    let context = WebContext::default().expect("Failed to initialize WebContext");
+    if let Some(cm) = context.cookie_manager() {
+        if let Some(path_str) = state.borrow().cookie_file.to_str() {
+            cm.set_persistent_storage(path_str, CookiePersistentStorage::Sqlite);
+        }
+    }
+    let settings = Settings::new();
+
+    apply_state_to_engine(&state.borrow(), &context, &settings);
+
+    let download_shelf = attach_download_manager(&context, &notebook, &state);
+
+    root_box.pack_start(&notebook, true, true, 0);
+    root_box.pack_start(&download_shelf, false, false, 0);
+    window.add(&root_box);
+
+    let win_new = window.clone();
+    let nb_new = notebook.clone();
+    let ntb_new = new_tab_btn.clone();
+    let ctx_new = context.clone();
+    let set_new = settings.clone();
+    let state_new = state.clone();
+    let fs_new = is_fullscreen.clone();
+    new_tab_btn.connect_clicked(move |_| {
+        create_tab(
+            &win_new,
+            &nb_new,
+            &ntb_new,
+            "archy://start",
+            &ctx_new,
+            &set_new,
+            state_new.clone(),
+            fs_new.clone(),
+        );
+    });
+
+    let ctx_purge = context.clone();
+    let set_purge = settings.clone();
+    let state_purge = state.clone();
+    let ntb_purge = new_tab_btn.clone();
+    notebook.connect_switch_page(move |nb, _, new_page_num| {
+        restore_tab_if_suspended(nb, new_page_num, &state_purge);
+        let (is_4gb, cap_mb) = {
+            let st = state_purge.borrow();
+            (st.active_profile_gb <= 4, st.ram_cap_mb.max(512))
+        };
+        if is_4gb {
+            let live_mb = ram::measure_browser_ram_mb();
+            if live_mb >= (cap_mb * 85) / 100 {
+                suspend_background_tabs(nb, Some(new_page_num), &state_purge);
+                ctx_purge.clear_cache();
+            }
+        }
+        enforce_tab_and_ram_limits(nb, &ntb_purge, &state_purge, &ctx_purge, &set_purge);
+    });
+
+    let nb_timer = notebook.clone();
+    let ntb_timer = new_tab_btn.clone();
+    let state_timer = state.clone();
+    let ctx_timer = context.clone();
+    let set_timer = settings.clone();
+    timeout_add_local(Duration::from_secs(2), move || {
+        let is_4gb = state_timer.borrow().active_profile_gb <= 4;
+
+        let mut settings_webviews = Vec::new();
+        let n = nb_timer.n_pages();
+        for i in 0..n {
+            if let Some(page_widget) = nb_timer.nth_page(Some(i)) {
+                if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                    for child in page_box.children() {
+                        if let Ok(wv) = child.downcast::<WebView>() {
+                            if wv.title().map(|t| t.as_str() == "Settings").unwrap_or(false) {
+                                settings_webviews.push(wv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_4gb {
+            enforce_tab_and_ram_limits(&nb_timer, &ntb_timer, &state_timer, &ctx_timer, &set_timer);
+        }
+
+        if !settings_webviews.is_empty() {
+            let tele = measure_live_ram_telemetry();
+            let (open_tabs, cap_mb, bare_min_mb) = {
+                let st = state_timer.borrow();
+                (
+                    st.open_tab_count.max(1),
+                    st.ram_cap_mb,
+                    st.bare_min_tab_mb,
+                )
+            };
+
+            let js_update = format!(
+                "javascript:(function(){{if(window.__archyUpdateRamTelemetry)window.__archyUpdateRamTelemetry({},{},{},{},{},{},{},{},{},{});}})();void(0);",
+                tele.browser_total_mb,
+                tele.ui_process_mb,
+                tele.webkit_engines_mb,
+                tele.process_count,
+                tele.sys_used_mb,
+                tele.sys_total_mb,
+                open_tabs,
+                if is_4gb { "true" } else { "false" },
+                cap_mb,
+                bare_min_mb
+            );
+
+            for wv in settings_webviews {
+                wv.load_uri(&js_update);
+            }
+        }
+
+        ControlFlow::Continue
+    });
+
+    let state_checkin = state.clone();
+    let nb_checkin = notebook.clone();
+    timeout_add_local(Duration::from_secs(3), move || {
+        let (should_check, manifest_url) = {
+            let st = state_checkin.borrow();
+            let six_hours_ms = 6 * 60 * 60 * 1000;
+            let due = now_unix_ms().saturating_sub(st.last_checkin_ts) >= six_hours_ms;
+            (st.auto_check_updates && due, st.update_manifest_url.clone())
+        };
+
+        if should_check {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let res = state::check_for_browser_update(&manifest_url);
+                let _ = tx.send(res);
+            });
+
+            let st_poll = state_checkin.clone();
+            let nb_poll = nb_checkin.clone();
+            timeout_add_local(Duration::from_millis(500), move || match rx.try_recv() {
+                Ok(Ok((remote_ver, dl_url, _notes))) => {
+                    let mut st = st_poll.borrow_mut();
+                    st.last_checkin_ts = now_unix_ms();
+                    st.latest_remote_version = Some(remote_ver.clone());
+                    st.update_download_url = dl_url;
+                    if state::is_newer_version(&remote_ver, APP_VERSION) {
+                        st.update_available = true;
+                        st.update_status_text = format!(
+                            "Update available: v{} (you have v{})",
+                            remote_ver, APP_VERSION
+                        );
+                    } else {
+                        st.update_available = false;
+                        st.update_status_text = format!(
+                            "Up to date! Archy Browser v{} is the latest version.",
+                            APP_VERSION
+                        );
+                    }
+                    st.save_config();
+
+                    let n = nb_poll.n_pages();
+                    for i in 0..n {
+                        if let Some(page_widget) = nb_poll.nth_page(Some(i)) {
+                            if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                                for child in page_box.children() {
+                                    if let Ok(wv) = child.downcast::<WebView>() {
+                                        if wv.title().map(|t| t.as_str() == "Settings").unwrap_or(false) {
+                                            wv.load_html(&generate_settings_html(&st), None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ControlFlow::Break
+                }
+                Ok(Err(_)) => ControlFlow::Break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ControlFlow::Break,
+            });
+        }
+
+        ControlFlow::Break
+    });
+
+    window.show_all();
+    create_tab(
+        &window,
+        &notebook,
+        &new_tab_btn,
+        "archy://start",
+        &context,
+        &settings,
+        state,
+        is_fullscreen,
+    );
+}
+
+fn configure_gpu_acceleration_env() {
+    // Respect explicit user overrides if already set in the environment
+    let has_user_override = env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some()
+        || env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_some()
+        || env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_some()
+        || env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_some();
+
+    if !has_user_override {
+        let is_wayland = env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+            || env::var_os("WAYLAND_DISPLAY").is_some();
+
+        let has_nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
+
+        if env::var_os("WEBKIT_FORCE_COMPOSITING_MODE").is_none() {
+            env::set_var("WEBKIT_FORCE_COMPOSITING_MODE", "1");
+        }
+
+        if is_wayland && has_nvidia {
+            // Keeps full GPU hardware acceleration active while avoiding Wayland Error 71 crashes
+            env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        }
+    }
+}
+
+fn main() {
+    configure_gpu_acceleration_env();
+
+    let detected_ram_gb = detect_total_ram_gb();
+
+    if detected_ram_gb <= 4 {
+        env::set_var("JSC_gcMaxHeapSize", "512M");
+        env::set_var("MALLOC_TRIM_THRESHOLD_", "65536");
+    }
+
+    let app = Application::builder()
+        .application_id("com.system.archy")
+        .build();
+    app.connect_activate(build_ui);
+    app.run();
+}

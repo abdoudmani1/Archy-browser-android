@@ -1,0 +1,1570 @@
+use gtk::gdk::{ModifierType, ScrollDirection};
+use gtk::glib::Propagation;
+use gtk::pango::EllipsizeMode;
+use gtk::prelude::*;
+use gtk::{
+    ApplicationWindow, Box as GtkBox, Button, CheckButton, Entry, FileChooserAction,
+    FileChooserNative, Image, Label, Notebook, Orientation, ReliefStyle, ResponseType,
+};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use webkit2gtk::{FindControllerExt, FindOptions, LoadEvent, Settings, SettingsExt, WebContext, WebContextExt, WebView, WebViewExt};
+
+use crate::downloads::{generate_downloads_page_html, HISTORY_CARD_CSS};
+use crate::extensions::{
+    generate_extensions_html, generate_store_html, open_extensions_puzzle_popover,
+    sync_webview_user_content,
+};
+use crate::ram::{enforce_tab_and_ram_limits, measure_browser_ram_mb, measure_live_ram_telemetry, per_tab_allocation_mb};
+use crate::state::{
+    badge_btn, extract_domain, html_escape, BrowserState, HistoryEntry, APP_VERSION,
+    UA_CHROME_LINUX, UA_FIREFOX_LINUX,
+};
+
+pub fn generate_start_page_html(state: &BrowserState) -> String {
+    let (action, placeholder) = match state.search_engine.as_str() {
+        "ddg" => ("https://duckduckgo.com/", "Search on DuckDuckGo"),
+        "brave" => ("https://search.brave.com/search", "Search on Brave"),
+        _ => ("https://www.google.com/search", "Search on Google"),
+    };
+    let update_pill = if state.update_available {
+        format!(
+            r##"<div onclick="document.title='ARCHY_CMD:nav_settings'" style="position:fixed;top:18px;right:22px;background:#1e1e2e;border:1px solid #a6e3a1;color:#a6e3a1;padding:8px 14px;border-radius:20px;font-size:0.85rem;font-weight:bold;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,0.25);">Update available: v{} &rarr; Click to install</div>"##,
+            html_escape(state.latest_remote_version.as_deref().unwrap_or("new"))
+        )
+    } else {
+        String::new()
+    };
+
+    include_str!("ui/start.html")
+        .replace("{{UPDATE_PILL}}", &update_pill)
+        .replace("{{LOGO}}", &state.logo_data_uri)
+        .replace("{{ACTION}}", action)
+        .replace("{{PLACEHOLDER}}", placeholder)
+}
+
+fn render_clean_history_cards(entries: &[HistoryEntry], limit: usize) -> String {
+    if entries.is_empty() {
+        return String::from(
+            r##"<div style="color:#a6adc8;padding:16px 0;">No browsing history recorded yet.</div>"##,
+        );
+    }
+
+    let mut out = String::from(r##"<div class="history-list">"##);
+    for entry in entries.iter().rev().take(limit) {
+        let domain = extract_domain(&entry.url);
+        let initial = domain
+            .chars()
+            .next()
+            .unwrap_or('W')
+            .to_ascii_uppercase();
+        let safe_title = html_escape(&entry.title);
+        let safe_url = html_escape(&entry.url);
+        let safe_domain = html_escape(&domain);
+        let favicon_url = format!(
+            "https://www.google.com/s2/favicons?sz=64&domain_url={}",
+            safe_domain
+        );
+
+        out.push_str(&format!(
+            r##"<div class="history-item">
+                <a class="history-main" href="{url}">
+                    <div class="history-avatar">
+                        <img class="history-favicon" src="{favicon}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+                        <span class="history-fallback" style="display:none;">{initial}</span>
+                    </div>
+                    <div class="history-meta">
+                        <div class="history-title">{title}</div>
+                        <div class="history-sub">
+                            <span class="history-domain">{domain}</span>
+                            <span class="history-url">{url}</span>
+                        </div>
+                    </div>
+                </a>
+                <div class="history-actions">
+                    <span class="history-time" data-ts="{ts}"></span>
+                    <button class="history-del-btn" title="Remove from History" onclick="document.title='ARCHY_CMD:del_history:{url}'">Remove</button>
+                </div>
+            </div>"##,
+            url = safe_url,
+            favicon = favicon_url,
+            initial = initial,
+            title = safe_title,
+            domain = safe_domain,
+            ts = entry.timestamp_ms
+        ));
+    }
+    out.push_str(
+        r##"</div>
+        <script>
+            document.querySelectorAll('.history-time[data-ts]').forEach(el => {
+                const ts = Number(el.getAttribute('data-ts'));
+                if (ts > 0) {
+                    const d = new Date(ts);
+                    el.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                }
+            });
+        </script>"##,
+    );
+    out
+}
+
+pub fn generate_history_page_html(state: &BrowserState) -> String {
+    include_str!("ui/history.html")
+        .replace("{{HISTORY_CSS}}", HISTORY_CARD_CSS)
+        .replace("{{CARDS}}", &render_clean_history_cards(&state.history_cache, 60))
+}
+
+pub fn generate_settings_html(state: &BrowserState) -> String {
+    let tele = measure_live_ram_telemetry();
+    let is_4gb_mode = state.active_profile_gb <= 4;
+    let per_tab_mb = per_tab_allocation_mb(state.ram_cap_mb, state.open_tab_count);
+    let max_tabs_4gb = (state.ram_cap_mb / state.bare_min_tab_mb.max(1)).max(1);
+
+    let denom_mb = if is_4gb_mode {
+        state.ram_cap_mb.max(1)
+    } else {
+        tele.sys_total_mb.max(1)
+    };
+    let bar_pct = ((tele.browser_total_mb as f64 / denom_mb as f64) * 100.0)
+        .round()
+        .clamp(2.0, 100.0);
+
+    let (cap_label_text, profile_desc, cap_controls_html) = if is_4gb_mode {
+        (
+            format!("{} MB / {} MB Cap (4GB Mode Active)", tele.browser_total_mb, state.ram_cap_mb),
+            format!(
+                "4GB Profile (Strict {} MB Cap): {} tab(s) open -> {} MB budget per tab (Bare minimum: {} MB/tab, max {} tabs). Background tabs suspend automatically.",
+                state.ram_cap_mb, state.open_tab_count, per_tab_mb, state.bare_min_tab_mb, max_tabs_4gb
+            ),
+            format!(
+                r##"<div class="row">
+                    <span>4GB Mode Total RAM Cap Presets (1.5 GB - 1.6 GB recommended for YouTube):</span>
+                    <div class="btn-group">{cap1024} {cap1536} {cap1600} {cap2048} {cap3072}</div>
+                </div>
+                <div class="row">
+                    <span>Custom 4GB Mode RAM Cap (MB):</span>
+                    <div>
+                        <input id="custom_cap_input" class="text-input" type="number" min="512" max="16384" value="{ram_cap}" style="width:110px;">
+                        <button class="action-btn" onclick="document.title='ARCHY_CMD:set_ram_cap:'+document.getElementById('custom_cap_input').value">Apply RAM Cap</button>
+                    </div>
+                </div>
+                <div class="row">
+                    <span>4GB Mode Per-Tab Bare Minimum (Locks '+' button when reached):</span>
+                    <div class="btn-group">{min200} {min250} {min300} {min400}</div>
+                </div>
+                <div class="row">
+                    <span>Custom Per-Tab Bare Minimum (MB):</span>
+                    <div>
+                        <input id="custom_min_input" class="text-input" type="number" min="150" max="4096" value="{bare_min}" style="width:110px;">
+                        <button class="action-btn" onclick="document.title='ARCHY_CMD:set_bare_min:'+document.getElementById('custom_min_input').value">Apply Tab Minimum</button>
+                    </div>
+                </div>"##,
+                ram_cap = state.ram_cap_mb,
+                bare_min = state.bare_min_tab_mb,
+                cap1024 = badge_btn(state.ram_cap_mb == 1024, "set_ram_cap:1024", "1.0 GB [On]", "1.0 GB"),
+                cap1536 = badge_btn(state.ram_cap_mb == 1536, "set_ram_cap:1536", "1.5 GB [On]", "1.5 GB"),
+                cap1600 = badge_btn(state.ram_cap_mb == 1600, "set_ram_cap:1600", "1.6 GB [On]", "1.6 GB"),
+                cap2048 = badge_btn(state.ram_cap_mb == 2048, "set_ram_cap:2048", "2.0 GB [On]", "2.0 GB"),
+                cap3072 = badge_btn(state.ram_cap_mb == 3072, "set_ram_cap:3072", "3.0 GB [On]", "3.0 GB"),
+                min200 = badge_btn(state.bare_min_tab_mb == 200, "set_bare_min:200", "200 MB [On]", "200 MB"),
+                min250 = badge_btn(state.bare_min_tab_mb == 250, "set_bare_min:250", "250 MB [On]", "250 MB"),
+                min300 = badge_btn(state.bare_min_tab_mb == 300, "set_bare_min:300", "300 MB (Video) [On]", "300 MB (Video)"),
+                min400 = badge_btn(state.bare_min_tab_mb == 400, "set_bare_min:400", "400 MB [On]", "400 MB"),
+            ),
+        )
+    } else if state.active_profile_gb <= 8 {
+        (
+            format!("{} MB (Uncapped in 8GB Mode)", tele.browser_total_mb),
+            "8GB Profile (Balanced): Uncapped RAM, background music continues playing across tabs, page history cache disabled.".to_string(),
+            String::from(
+                r##"<div class="row"><span style="color:#a6adc8;">Strict RAM Cap & Tab Locking are only active when <b>4GB Extreme</b> mode is selected above.</span></div>"##,
+            ),
+        )
+    } else {
+        (
+            format!("{} MB (Uncapped in 16GB+ Mode)", tele.browser_total_mb),
+            "16GB+ Profile (Performance): Uncapped RAM, unrestricted background media, and full history caching enabled.".to_string(),
+            String::from(
+                r##"<div class="row"><span style="color:#a6adc8;">Strict RAM Cap & Tab Locking are only active when <b>4GB Extreme</b> mode is selected above.</span></div>"##,
+            ),
+        )
+    };
+
+    let bookmarks_html = if state.bookmarks_cache.is_empty() {
+        String::from(
+            r##"<div style="color:#a6adc8;padding:10px 0;">No saved bookmarks yet. Click the star icon in the top bar or press Ctrl+D on any page.</div>"##,
+        )
+    } else {
+        let mut out = String::from(r##"<div class="history-list">"##);
+        for (t, u) in &state.bookmarks_cache {
+            let domain = extract_domain(u);
+            let initial = domain.chars().next().unwrap_or('B').to_ascii_uppercase();
+            let safe_domain = html_escape(&domain);
+            let favicon_url = format!(
+                "https://www.google.com/s2/favicons?sz=64&domain_url={}",
+                safe_domain
+            );
+            out.push_str(&format!(
+                r##"<div class="history-item">
+                    <a class="history-main" href="{url}">
+                        <div class="history-avatar">
+                            <img class="history-favicon" src="{favicon}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+                            <span class="history-fallback" style="display:none;">{initial}</span>
+                        </div>
+                        <div class="history-meta">
+                            <div class="history-title">{title}</div>
+                            <div class="history-sub">
+                                <span class="history-domain">{domain}</span>
+                                <span class="history-url">{url}</span>
+                            </div>
+                        </div>
+                    </a>
+                </div>"##,
+                url = html_escape(u),
+                favicon = favicon_url,
+                initial = initial,
+                title = html_escape(t),
+                domain = safe_domain
+            ));
+        }
+        out.push_str("</div>");
+        out
+    };
+
+    let history_html = render_clean_history_cards(&state.history_cache, 12);
+
+    include_str!("ui/settings.html")
+        .replace("{{HISTORY_CSS}}", HISTORY_CARD_CSS)
+        .replace("{{CAP_LABEL_TEXT}}", &cap_label_text)
+        .replace("{{UI_MB}}", &tele.ui_process_mb.to_string())
+        .replace("{{ENG_MB}}", &tele.webkit_engines_mb.to_string())
+        .replace("{{PROCS}}", &tele.process_count.to_string())
+        .replace("{{AVG_TAB_MB}}", &(tele.browser_total_mb / state.open_tab_count.max(1)).to_string())
+        .replace("{{TABS}}", &state.open_tab_count.to_string())
+        .replace("{{SYS_USED_GB}}", &format!("{:.2}", tele.sys_used_mb as f64 / 1024.0))
+        .replace("{{SYS_TOTAL_GB}}", &format!("{:.1}", tele.sys_total_mb as f64 / 1024.0))
+        .replace("{{SYS_PCT}}", &((tele.sys_used_mb * 100) / tele.sys_total_mb.max(1)).to_string())
+        .replace("{{DETECTED}}", &state.detected_ram_gb.to_string())
+        .replace("{{BAR_PCT}}", &bar_pct.to_string())
+        .replace("{{DESC}}", &profile_desc)
+        .replace("{{CAP_CONTROLS}}", &cap_controls_html)
+        .replace("{{P4}}", &badge_btn(state.active_profile_gb <= 4, "profile_4", "4GB Extreme [On]", "4GB Extreme"))
+        .replace("{{P8}}", &badge_btn(state.active_profile_gb > 4 && state.active_profile_gb <= 8, "profile_8", "8GB Balanced [On]", "8GB Balanced"))
+        .replace("{{P16}}", &badge_btn(state.active_profile_gb > 8, "profile_16", "16GB+ Perf [On]", "16GB+ Perf"))
+        .replace("{{EXT_COUNT}}", &state.installed_extensions.len().to_string())
+        .replace("{{SE_GOOGLE}}", &badge_btn(state.search_engine == "google", "se_google", "Google [On]", "Google"))
+        .replace("{{SE_DDG}}", &badge_btn(state.search_engine == "ddg", "se_ddg", "DuckDuckGo [On]", "DuckDuckGo"))
+        .replace("{{SE_BRAVE}}", &badge_btn(state.search_engine == "brave", "se_brave", "Brave [On]", "Brave"))
+        .replace("{{Z90}}", &badge_btn(state.default_zoom_percent == 90, "zoom_def_90", "90% [On]", "90%"))
+        .replace("{{Z100}}", &badge_btn(state.default_zoom_percent == 100, "zoom_def_100", "100% [On]", "100%"))
+        .replace("{{Z110}}", &badge_btn(state.default_zoom_percent == 110, "zoom_def_110", "110% [On]", "110%"))
+        .replace("{{Z125}}", &badge_btn(state.default_zoom_percent == 125, "zoom_def_125", "125% [On]", "125%"))
+        .replace("{{Z150}}", &badge_btn(state.default_zoom_percent == 150, "zoom_def_150", "150% [On]", "150%"))
+        .replace("{{ZTEXT}}", &badge_btn(state.zoom_text_only, "toggle_zoom_text", "Enabled", "Disabled"))
+        .replace("{{EXT_AD}}", &badge_btn(state.ext_adblock, "toggle_adblock", "Enabled", "Disabled"))
+        .replace("{{EXT_DARK}}", &badge_btn(state.ext_dark_mode, "toggle_dark", "Enabled", "Disabled"))
+        .replace("{{DOWNLOADS_PATH}}", &html_escape(&state.downloads_dir.display().to_string()))
+        .replace("{{EXT_PATH}}", &html_escape(&state.extensions_dir.display().to_string()))
+        .replace("{{COOKIE_PATH}}", &html_escape(&state.cookie_file.display().to_string()))
+        .replace("{{UA_DEF}}", &badge_btn(state.user_agent_mode == "default", "ua_default", "WebKit Default [On]", "WebKit Default"))
+        .replace("{{UA_CH}}", &badge_btn(state.user_agent_mode == "chrome", "ua_chrome", "Safari/WebKit [On]", "Safari/WebKit"))
+        .replace("{{UA_FF}}", &badge_btn(state.user_agent_mode == "firefox", "ua_firefox", "Firefox [On]", "Firefox"))
+        .replace("{{COOKIE_POLICY}}", &badge_btn(state.block_third_party_cookies, "toggle_third_party_cookies", "Blocked", "Allowed"))
+        .replace("{{AUTOPLAY_BTN}}", &badge_btn(state.autoplay_requires_gesture, "toggle_autoplay", "Blocked", "Allowed"))
+        .replace("{{JS_BTN}}", &badge_btn(state.enable_js, "toggle_js", "Enabled", "Disabled"))
+        .replace("{{WEBGL_BTN}}", &badge_btn(state.enable_webgl, "toggle_webgl", "Enabled", "Disabled"))
+        .replace("{{SCROLL_BTN}}", &badge_btn(state.enable_smooth_scroll, "toggle_scroll", "Enabled", "Disabled"))
+        .replace("{{AUDIO_BTN}}", &badge_btn(state.enable_webaudio, "toggle_audio", "Enabled", "Disabled"))
+        .replace("{{DEV_BTN}}", &badge_btn(state.enable_devtools, "toggle_devtools", "Enabled", "Disabled"))
+        .replace("{{BOOKMARKS}}", &bookmarks_html)
+        .replace("{{HISTORY}}", &history_html)
+        .replace("{{APP_VERSION}}", APP_VERSION)
+        .replace("{{LATEST_VERSION}}", state.latest_remote_version.as_deref().unwrap_or(APP_VERSION))
+        .replace("{{UPDATE_STATUS}}", &html_escape(&state.update_status_text))
+        .replace("{{UPDATE_MANIFEST_URL}}", &html_escape(&state.update_manifest_url))
+        .replace(
+            "{{AUTO_CHECK_BTN}}",
+            &badge_btn(state.auto_check_updates, "toggle_auto_update", "Enabled [On]", "Disabled"),
+        )
+        .replace(
+            "{{INSTALL_UPDATE_BTN}}",
+            if state.update_available && state.update_download_url.is_some() {
+                r##"<button class="action-btn" style="background:#a6e3a1;color:#11111b !important;" onclick="document.title='ARCHY_CMD:install_update'">Download &amp; Install Update</button>"##
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "{{RESTART_APP_BTN}}",
+            if state.update_status_text.contains("Restart") || state.update_status_text.contains("Downloaded latest") {
+                r##"<button class="secondary-btn" onclick="document.title='ARCHY_CMD:restart_browser'">Restart Archy Now</button>"##
+            } else {
+                ""
+            },
+        )
+}
+
+pub fn format_url_for_bar(raw_url: &str, state: &BrowserState) -> String {
+    if state.ext_server_port > 0 {
+        let prefix = format!("http://127.0.0.1:{}/ext/", state.ext_server_port);
+        if let Some(rest) = raw_url.strip_prefix(&prefix) {
+            let ext_id = rest.split('/').next().unwrap_or("");
+            if let Some(ext) = state.installed_extensions.iter().find(|e| e.id == ext_id) {
+                return format!("{}::settings", ext.display_name);
+            }
+            if !ext_id.is_empty() {
+                return format!("{}::settings", ext_id);
+            }
+        }
+    }
+    raw_url.to_string()
+}
+
+pub fn resolve_ext_settings_alias(input: &str, state: &BrowserState) -> Option<String> {
+    let trimmed = input.trim();
+    if let Some(ext_query) = trimmed.strip_suffix("::settings") {
+        let q = ext_query.trim().to_ascii_lowercase();
+        if state.ext_server_port > 0 {
+            if let Some(ext) = state.installed_extensions.iter().find(|e| {
+                e.display_name.to_ascii_lowercase() == q || e.id.to_ascii_lowercase() == q
+            }) {
+                if let Some(ref rel) = ext.options_rel_path {
+                    return Some(format!(
+                        "http://127.0.0.1:{}/ext/{}/{}",
+                        state.ext_server_port,
+                        ext.id,
+                        rel.trim_start_matches('/')
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_input(input: &str, search_engine: &str) -> String {
+    let input = input.trim();
+    if input.starts_with("http://")
+        || input.starts_with("https://")
+        || input.starts_with("archy://")
+        || input.starts_with("file://")
+    {
+        input.to_string()
+    } else if input.contains('.') && !input.contains(' ') {
+        format!("https://{}", input)
+    } else {
+        let query = input.replace(' ', "+");
+        match search_engine {
+            "ddg" => format!("https://duckduckgo.com/?q={}", query),
+            "brave" => format!("https://search.brave.com/search?q={}", query),
+            _ => format!("https://www.google.com/search?q={}", query),
+        }
+    }
+}
+
+pub fn update_zoom(webview: &WebView, zoom_badge: &Button, new_zoom: f64, default_pct: u32) {
+    let clamped = (new_zoom * 100.0).round().clamp(25.0, 500.0) / 100.0;
+    let pct = (clamped * 100.0).round() as u32;
+    webview.set_zoom_level(clamped);
+    zoom_badge.set_label(&format!("{}%", pct));
+    zoom_badge.set_visible(pct != default_pct);
+}
+
+pub fn update_tab_icon_for_url(tab_icon: &Image, url: &str) {
+    if url.starts_with("archy://start") {
+        tab_icon.set_from_icon_name(Some("user-home-symbolic"), gtk::IconSize::Menu);
+    } else if url.starts_with("archy://settings") || url.starts_with("archy://history") {
+        tab_icon.set_from_icon_name(Some("preferences-system-symbolic"), gtk::IconSize::Menu);
+    } else if url.starts_with("archy://store") || url.starts_with("archy://extensions") {
+        tab_icon.set_from_icon_name(Some("application-x-addon-symbolic"), gtk::IconSize::Menu);
+    } else if url.starts_with("archy://downloads") {
+        tab_icon.set_from_icon_name(Some("folder-download-symbolic"), gtk::IconSize::Menu);
+    } else {
+        tab_icon.set_from_icon_name(Some("applications-internet-symbolic"), gtk::IconSize::Menu);
+    }
+    tab_icon.set_visible(true);
+}
+
+pub fn load_archy_or_web_url(
+    webview: &WebView,
+    url_entry: &Entry,
+    tab_icon: &Image,
+    label: &Label,
+    state: &Rc<RefCell<BrowserState>>,
+    target_url: &str,
+) {
+    let display_url = format_url_for_bar(target_url, &state.borrow());
+    url_entry.set_text(&display_url);
+    if display_url.ends_with("::settings") {
+        tab_icon.set_from_icon_name(Some("application-x-addon-symbolic"), gtk::IconSize::Menu);
+        tab_icon.set_visible(true);
+    } else {
+        update_tab_icon_for_url(tab_icon, target_url);
+    }
+    webview.stop_loading();
+    if target_url == "archy://start" {
+        label.set_text("New Tab");
+        webview.load_html(&generate_start_page_html(&state.borrow()), None);
+    } else if target_url == "archy://settings" {
+        label.set_text("Settings");
+        webview.load_html(&generate_settings_html(&state.borrow()), None);
+    } else if target_url == "archy://store" {
+        label.set_text("Add-on Store");
+        webview.load_html(&generate_store_html(&state.borrow()), None);
+    } else if target_url == "archy://extensions" {
+        label.set_text("Extensions");
+        webview.load_html(&generate_extensions_html(&state.borrow()), None);
+    } else if target_url == "archy://history" {
+        label.set_text("History");
+        webview.load_html(&generate_history_page_html(&state.borrow()), None);
+    } else if target_url == "archy://downloads" {
+        label.set_text("Downloads");
+        webview.load_html(&generate_downloads_page_html(&state.borrow()), None);
+    } else {
+        webview.load_uri(target_url);
+    }
+}
+
+pub fn reload_tab_safely(
+    webview: &WebView,
+    url_entry: &Entry,
+    tab_icon: &Image,
+    label: &Label,
+    state: &Rc<RefCell<BrowserState>>,
+) {
+    let cur = url_entry.text().to_string();
+    if cur.starts_with("archy://") {
+        load_archy_or_web_url(webview, url_entry, tab_icon, label, state, &cur);
+    } else if let Some(ext_url) = resolve_ext_settings_alias(&cur, &state.borrow()) {
+        load_archy_or_web_url(webview, url_entry, tab_icon, label, state, &ext_url);
+    } else {
+        webview.reload();
+    }
+}
+
+pub fn execute_find(webview: &WebView, query: &str, case_sensitive: bool) {
+    if let Some(fc) = webview.find_controller() {
+        if query.is_empty() {
+            fc.search_finish();
+        } else {
+            let mut opts = FindOptions::WRAP_AROUND.bits();
+            if !case_sensitive {
+                opts |= FindOptions::CASE_INSENSITIVE.bits();
+            }
+            fc.search(query, opts, 1000);
+        }
+    }
+}
+
+pub fn pick_folder_dialog(
+    window: &ApplicationWindow,
+    title: &str,
+    current: &PathBuf,
+) -> Option<PathBuf> {
+    let dialog = FileChooserNative::new(
+        Some(title),
+        Some(window),
+        FileChooserAction::SelectFolder,
+        Some("Select Folder"),
+        Some("Cancel"),
+    );
+    let _ = dialog.set_current_folder(current);
+    if dialog.run() == ResponseType::Accept {
+        dialog.filename()
+    } else {
+        None
+    }
+}
+
+pub fn create_tab(
+    window: &ApplicationWindow,
+    notebook: &Notebook,
+    new_tab_btn: &Button,
+    url: &str,
+    context: &WebContext,
+    settings: &Settings,
+    state: Rc<RefCell<BrowserState>>,
+    is_fullscreen: Rc<Cell<bool>>,
+) {
+    if notebook.n_pages() > 0 && state.borrow().active_profile_gb <= 4 {
+        let current_tabs = notebook.n_pages() as u64;
+        let cap_mb = state.borrow().ram_cap_mb.max(512);
+        let bare_min_mb = state.borrow().bare_min_tab_mb.max(150);
+        let next_per_tab = cap_mb / (current_tabs + 1);
+        let live_ram = measure_browser_ram_mb();
+        if next_per_tab < bare_min_mb || live_ram >= cap_mb {
+            enforce_tab_and_ram_limits(notebook, new_tab_btn, &state, context, settings);
+            return;
+        }
+    }
+
+    let page_box = GtkBox::new(Orientation::Vertical, 0);
+
+    let nav_bar = GtkBox::new(Orientation::Horizontal, 5);
+    nav_bar.set_margin_start(8);
+    nav_bar.set_margin_end(8);
+    nav_bar.set_margin_top(6);
+    nav_bar.set_margin_bottom(6);
+
+    let back_btn = Button::with_label("<");
+    let fwd_btn = Button::with_label(">");
+    let reload_btn = Button::from_icon_name(Some("view-refresh-symbolic"), gtk::IconSize::Button);
+
+    let url_entry = Entry::new();
+    url_entry.set_placeholder_text(Some("Search on Google or enter a URL..."));
+    url_entry.set_hexpand(true);
+
+    let initial_zoom_pct = state.borrow().default_zoom_percent;
+    let zoom_badge = Button::with_label(&format!("{}%", initial_zoom_pct));
+    zoom_badge.set_tooltip_text(Some("Reset Zoom (Ctrl+0)"));
+    zoom_badge.set_no_show_all(true);
+    zoom_badge.set_visible(false);
+
+    let bookmark_btn = Button::from_icon_name(Some("starred-symbolic"), gtk::IconSize::Button);
+    bookmark_btn.set_tooltip_text(Some("Bookmark Page (Ctrl+D)"));
+
+    let downloads_btn =
+        Button::from_icon_name(Some("folder-download-symbolic"), gtk::IconSize::Button);
+    downloads_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
+
+    let ext_btn =
+        Button::from_icon_name(Some("application-x-addon-symbolic"), gtk::IconSize::Button);
+    ext_btn.set_tooltip_text(Some("Extensions"));
+
+    let settings_btn =
+        Button::from_icon_name(Some("preferences-system-symbolic"), gtk::IconSize::Button);
+    settings_btn.set_tooltip_text(Some("Settings"));
+
+    nav_bar.pack_start(&back_btn, false, false, 0);
+    nav_bar.pack_start(&fwd_btn, false, false, 0);
+    nav_bar.pack_start(&reload_btn, false, false, 0);
+    nav_bar.pack_start(&url_entry, true, true, 0);
+    nav_bar.pack_start(&zoom_badge, false, false, 0);
+    nav_bar.pack_start(&bookmark_btn, false, false, 0);
+    nav_bar.pack_start(&downloads_btn, false, false, 0);
+    nav_bar.pack_start(&ext_btn, false, false, 0);
+    nav_bar.pack_start(&settings_btn, false, false, 0);
+
+    let find_bar = GtkBox::new(Orientation::Horizontal, 6);
+    find_bar.set_margin_start(10);
+    find_bar.set_margin_end(10);
+    find_bar.set_margin_bottom(6);
+    find_bar.set_no_show_all(true);
+    find_bar.set_visible(false);
+
+    let find_entry = Entry::new();
+    find_entry.set_placeholder_text(Some("Find in page..."));
+    find_entry.set_width_chars(28);
+    let find_prev_btn = Button::with_label("Prev");
+    let find_next_btn = Button::with_label("Next");
+    let find_case_check = CheckButton::with_label("Match Case");
+    let find_close_btn = Button::with_label("Close");
+
+    find_entry.show();
+    find_prev_btn.show();
+    find_next_btn.show();
+    find_case_check.show();
+    find_close_btn.show();
+
+    find_bar.pack_start(&find_entry, false, false, 0);
+    find_bar.pack_start(&find_prev_btn, false, false, 0);
+    find_bar.pack_start(&find_next_btn, false, false, 0);
+    find_bar.pack_start(&find_case_check, false, false, 4);
+    find_bar.pack_start(&find_close_btn, false, false, 0);
+
+    let webview = WebView::with_context(context);
+    webview.set_settings(settings);
+    webview.set_hexpand(true);
+    webview.set_vexpand(true);
+    webview.set_zoom_level(initial_zoom_pct as f64 / 100.0);
+
+    sync_webview_user_content(&webview, &state.borrow());
+
+    page_box.pack_start(&nav_bar, false, false, 0);
+    page_box.pack_start(&find_bar, false, false, 0);
+    page_box.pack_start(&webview, true, true, 0);
+    page_box.show_all();
+
+    let tab_box = GtkBox::new(Orientation::Horizontal, 6);
+    let tab_icon =
+        Image::from_icon_name(Some("applications-internet-symbolic"), gtk::IconSize::Menu);
+    update_tab_icon_for_url(&tab_icon, url);
+
+    let label = Label::new(Some("New Tab"));
+    label.set_ellipsize(EllipsizeMode::End);
+    label.set_width_chars(15);
+    label.set_max_width_chars(28);
+    label.set_halign(gtk::Align::Start);
+
+    let close_btn = Button::from_icon_name(Some("window-close-symbolic"), gtk::IconSize::Menu);
+    close_btn.set_relief(ReliefStyle::None);
+
+    tab_box.pack_start(&tab_icon, false, false, 0);
+    tab_box.pack_start(&label, true, true, 0);
+    tab_box.pack_start(&close_btn, false, false, 0);
+    tab_box.show_all();
+
+    let index = notebook.append_page(&page_box, Some(&tab_box));
+    notebook.set_tab_reorderable(&page_box, true);
+
+    enforce_tab_and_ram_limits(notebook, new_tab_btn, &state, context, settings);
+    load_archy_or_web_url(&webview, &url_entry, &tab_icon, &label, &state, url);
+
+    let wv_dl_nav = webview.clone();
+    let url_dl_nav = url_entry.clone();
+    let icon_dl_nav = tab_icon.clone();
+    let lbl_dl_nav = label.clone();
+    let st_dl_nav = state.clone();
+    downloads_btn.connect_clicked(move |_| {
+        load_archy_or_web_url(
+            &wv_dl_nav,
+            &url_dl_nav,
+            &icon_dl_nav,
+            &lbl_dl_nav,
+            &st_dl_nav,
+            "archy://downloads",
+        );
+    });
+
+    let state_pop = state.clone();
+    let wv_pop = webview.clone();
+    let url_pop = url_entry.clone();
+    let icon_pop = tab_icon.clone();
+    let label_pop = label.clone();
+    let nb_pop = notebook.clone();
+    let ctx_pop = context.clone();
+    let set_pop = settings.clone();
+    ext_btn.connect_clicked(move |btn| {
+        open_extensions_puzzle_popover(
+            btn,
+            &wv_pop,
+            &url_pop,
+            &icon_pop,
+            &label_pop,
+            &nb_pop,
+            &ctx_pop,
+            &set_pop,
+            state_pop.clone(),
+        );
+    });
+
+    let wv_fe_change = webview.clone();
+    let fc_check_change = find_case_check.clone();
+    find_entry.connect_changed(move |entry| {
+        execute_find(
+            &wv_fe_change,
+            entry.text().as_str(),
+            fc_check_change.is_active(),
+        );
+    });
+
+    let wv_fe_act = webview.clone();
+    find_entry.connect_activate(move |_| {
+        if let Some(fc) = wv_fe_act.find_controller() {
+            fc.search_next();
+        }
+    });
+
+    let wv_fnext = webview.clone();
+    find_next_btn.connect_clicked(move |_| {
+        if let Some(fc) = wv_fnext.find_controller() {
+            fc.search_next();
+        }
+    });
+
+    let wv_fprev = webview.clone();
+    find_prev_btn.connect_clicked(move |_| {
+        if let Some(fc) = wv_fprev.find_controller() {
+            fc.search_previous();
+        }
+    });
+
+    let wv_fcase = webview.clone();
+    let fe_fcase = find_entry.clone();
+    find_case_check.connect_toggled(move |chk| {
+        execute_find(&wv_fcase, fe_fcase.text().as_str(), chk.is_active());
+    });
+
+    let fb_close = find_bar.clone();
+    let wv_fclose = webview.clone();
+    find_close_btn.connect_clicked(move |_| {
+        fb_close.set_visible(false);
+        if let Some(fc) = wv_fclose.find_controller() {
+            fc.search_finish();
+        }
+    });
+
+    let fb_esc = find_bar.clone();
+    let wv_esc = webview.clone();
+    find_entry.connect_key_press_event(move |_, event| {
+        if event.keyval() == gtk::gdk::keys::constants::Escape {
+            fb_esc.set_visible(false);
+            if let Some(fc) = wv_esc.find_controller() {
+                fc.search_finish();
+            }
+            return Propagation::Stop;
+        }
+        Propagation::Proceed
+    });
+
+    let z_btn_scroll = zoom_badge.clone();
+    let state_scroll = state.clone();
+    webview.connect_scroll_event(move |wv, event| {
+        if event.state().contains(ModifierType::CONTROL_MASK) {
+            let current = wv.zoom_level();
+            let delta = match event.direction() {
+                ScrollDirection::Up => 0.10,
+                ScrollDirection::Down => -0.10,
+                ScrollDirection::Smooth => {
+                    let (_, dy) = event.delta();
+                    if dy < 0.0 {
+                        0.10
+                    } else if dy > 0.0 {
+                        -0.10
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            if delta != 0.0 {
+                let def_pct = state_scroll.borrow().default_zoom_percent;
+                update_zoom(wv, &z_btn_scroll, current + delta, def_pct);
+            }
+            return Propagation::Stop;
+        }
+        Propagation::Proceed
+    });
+
+    let z_btn_key = zoom_badge.clone();
+    let state_key = state.clone();
+    let fb_key = find_bar.clone();
+    let fe_key = find_entry.clone();
+    let url_key = url_entry.clone();
+    let nb_key = notebook.clone();
+    let ntb_key = new_tab_btn.clone();
+    let page_key = page_box.clone();
+    let ctx_key = context.clone();
+    let set_key = settings.clone();
+    let win_key = window.clone();
+    let fs_key = is_fullscreen.clone();
+    let icon_key = tab_icon.clone();
+    let lbl_key = label.clone();
+    webview.connect_key_press_event(move |wv, event| {
+        let keyval = event.keyval();
+        if keyval == gtk::gdk::keys::constants::Escape && fb_key.is_visible() {
+            fb_key.set_visible(false);
+            if let Some(fc) = wv.find_controller() {
+                fc.search_finish();
+            }
+            return Propagation::Stop;
+        }
+        if keyval == gtk::gdk::keys::constants::F5 {
+            reload_tab_safely(wv, &url_key, &icon_key, &lbl_key, &state_key);
+            return Propagation::Stop;
+        }
+        if keyval == gtk::gdk::keys::constants::F11 {
+            if fs_key.get() {
+                win_key.unfullscreen();
+                fs_key.set(false);
+            } else {
+                win_key.fullscreen();
+                fs_key.set(true);
+            }
+            return Propagation::Stop;
+        }
+        if keyval == gtk::gdk::keys::constants::F12 {
+            state_key.borrow_mut().enable_devtools = true;
+            set_key.set_enable_developer_extras(true);
+            return Propagation::Stop;
+        }
+
+        if event.state().contains(ModifierType::CONTROL_MASK) {
+            if let Some(ch) = keyval.to_unicode() {
+                let def_pct = state_key.borrow().default_zoom_percent;
+                match ch.to_ascii_lowercase() {
+                    'f' => {
+                        fb_key.set_visible(true);
+                        fe_key.grab_focus();
+                        fe_key.select_region(0, -1);
+                        return Propagation::Stop;
+                    }
+                    't' => {
+                        let target_url = if event.state().contains(ModifierType::SHIFT_MASK) {
+                            state_key
+                                .borrow_mut()
+                                .closed_tabs
+                                .pop()
+                                .unwrap_or_else(|| "archy://start".to_string())
+                        } else {
+                            "archy://start".to_string()
+                        };
+                        create_tab(
+                            &win_key,
+                            &nb_key,
+                            &ntb_key,
+                            &target_url,
+                            &ctx_key,
+                            &set_key,
+                            state_key.clone(),
+                            fs_key.clone(),
+                        );
+                        return Propagation::Stop;
+                    }
+                    'w' => {
+                        let closing_url = url_key.text().to_string();
+                        if !closing_url.is_empty() && closing_url != "archy://start" {
+                            state_key.borrow_mut().closed_tabs.push(closing_url);
+                        }
+                        if let Some(idx) = nb_key.page_num(&page_key) {
+                            state_key.borrow_mut().suspended_tabs.remove(&idx);
+                            nb_key.remove_page(Some(idx));
+                            if state_key.borrow().active_profile_gb <= 4 {
+                                ctx_key.clear_cache();
+                            }
+                            enforce_tab_and_ram_limits(
+                                &nb_key,
+                                &ntb_key,
+                                &state_key,
+                                &ctx_key,
+                                &set_key,
+                            );
+                        }
+                        return Propagation::Stop;
+                    }
+                    'l' => {
+                        url_key.grab_focus();
+                        url_key.select_region(0, -1);
+                        return Propagation::Stop;
+                    }
+                    'r' => {
+                        reload_tab_safely(wv, &url_key, &icon_key, &lbl_key, &state_key);
+                        return Propagation::Stop;
+                    }
+                    'd' => {
+                        let cur_url = url_key.text().to_string();
+                        let cur_title = wv
+                            .title()
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| cur_url.clone());
+                        state_key.borrow_mut().add_bookmark(&cur_title, &cur_url);
+                        return Propagation::Stop;
+                    }
+                    'h' => {
+                        load_archy_or_web_url(
+                            wv,
+                            &url_key,
+                            &icon_key,
+                            &lbl_key,
+                            &state_key,
+                            "archy://history",
+                        );
+                        return Propagation::Stop;
+                    }
+                    'j' => {
+                        load_archy_or_web_url(
+                            wv,
+                            &url_key,
+                            &icon_key,
+                            &lbl_key,
+                            &state_key,
+                            "archy://downloads",
+                        );
+                        return Propagation::Stop;
+                    }
+                    '+' | '=' => {
+                        update_zoom(wv, &z_btn_key, wv.zoom_level() + 0.10, def_pct);
+                        return Propagation::Stop;
+                    }
+                    '-' | '_' => {
+                        update_zoom(wv, &z_btn_key, wv.zoom_level() - 0.10, def_pct);
+                        return Propagation::Stop;
+                    }
+                    '0' => {
+                        let def = def_pct as f64 / 100.0;
+                        update_zoom(wv, &z_btn_key, def, def_pct);
+                        return Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Propagation::Proceed
+    });
+
+    let wv_zrst = webview.clone();
+    let z_btn_rst = zoom_badge.clone();
+    let state_rst = state.clone();
+    zoom_badge.connect_clicked(move |_| {
+        let def_pct = state_rst.borrow().default_zoom_percent;
+        update_zoom(&wv_zrst, &z_btn_rst, def_pct as f64 / 100.0, def_pct);
+    });
+
+    let wv_bm = webview.clone();
+    let url_bm = url_entry.clone();
+    let state_bm = state.clone();
+    bookmark_btn.connect_clicked(move |_| {
+        let cur_url = url_bm.text().to_string();
+        let cur_title = wv_bm
+            .title()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| cur_url.clone());
+        state_bm.borrow_mut().add_bookmark(&cur_title, &cur_url);
+    });
+
+    let wv_load = webview.clone();
+    let state_load = state.clone();
+    let icon_load = tab_icon.clone();
+    let lbl_load = label.clone();
+    url_entry.connect_activate(move |entry| {
+        let raw_text = entry.text().to_string();
+        let parsed_url = {
+            let st = state_load.borrow();
+            if let Some(ext_url) = resolve_ext_settings_alias(&raw_text, &st) {
+                ext_url
+            } else {
+                parse_input(&raw_text, &st.search_engine)
+            }
+        };
+        load_archy_or_web_url(
+            &wv_load,
+            entry,
+            &icon_load,
+            &lbl_load,
+            &state_load,
+            &parsed_url,
+        );
+        wv_load.grab_focus();
+    });
+
+    let state_inject = state.clone();
+    let settings_inject = settings.clone();
+    let nb_inject = notebook.clone();
+    let ntb_inject = new_tab_btn.clone();
+    let ctx_inject = context.clone();
+    webview.connect_load_changed(move |wv, event| {
+        if let Some(uri) = wv.uri() {
+            let u = uri.as_str();
+            if event == LoadEvent::Started {
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    state_inject.borrow_mut().page_ads_blocked = 0;
+                }
+                if u.contains("addons.mozilla.org") {
+                    settings_inject.set_user_agent(Some(UA_FIREFOX_LINUX));
+                } else {
+                    let mode = state_inject.borrow().user_agent_mode.clone();
+                    match mode.as_str() {
+                        "firefox" => settings_inject.set_user_agent(Some(UA_FIREFOX_LINUX)),
+                        "chrome" => settings_inject.set_user_agent(Some(UA_CHROME_LINUX)),
+                        _ => settings_inject.set_user_agent(Some(UA_CHROME_LINUX)),
+                    }
+                }
+            } else if event == LoadEvent::Finished {
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    let host = extract_domain(u);
+                    let page_title = wv
+                        .title()
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| host.clone());
+                    let cached_js = {
+                        let mut st = state_inject.borrow_mut();
+                        let is_whitelisted = st.whitelisted_hosts.contains(&host);
+                        st.record_history(&page_title, u);
+                        if is_whitelisted {
+                            None
+                        } else {
+                            st.cached_injection_uri.clone()
+                        }
+                    };
+                    if let Some(js_uri) = cached_js {
+                        wv.load_uri(&js_uri);
+                    }
+                }
+                enforce_tab_and_ram_limits(
+                    &nb_inject,
+                    &ntb_inject,
+                    &state_inject,
+                    &ctx_inject,
+                    &settings_inject,
+                );
+            }
+        }
+    });
+
+    let entry_update = url_entry.clone();
+    let icon_update = tab_icon.clone();
+    let state_uri_up = state.clone();
+    webview.connect_uri_notify(move |wv| {
+        if let Some(uri) = wv.uri() {
+            let u = uri.as_str();
+            if u.starts_with("javascript:") || u.starts_with("about:") || u.starts_with("file://") {
+                return;
+            }
+            let display_u = format_url_for_bar(u, &state_uri_up.borrow());
+            entry_update.set_text(&display_u);
+            if display_u.ends_with("::settings") {
+                icon_update.set_from_icon_name(Some("application-x-addon-symbolic"), gtk::IconSize::Menu);
+                icon_update.set_visible(true);
+            } else {
+                update_tab_icon_for_url(&icon_update, u);
+            }
+        }
+    });
+
+    let label_clone = label.clone();
+    let state_cmd = state.clone();
+    let ctx_cmd = context.clone();
+    let set_cmd = settings.clone();
+    let z_btn_cmd = zoom_badge.clone();
+    let nb_cmd = notebook.clone();
+    let ntb_cmd = new_tab_btn.clone();
+    let win_cmd = window.clone();
+    let url_cmd = url_entry.clone();
+    let icon_cmd = tab_icon.clone();
+    webview.connect_title_notify(move |wv| {
+        if let Some(title) = wv.title() {
+            let t = title.as_str();
+            if let Some(cmd) = t.strip_prefix("ARCHY_CMD:") {
+                // Enforce origin locking: only allow privileged commands from internal archy:// pages
+                // (or local extension host pages); external http(s) pages may only report telemetry.
+                let cur_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+                let bar_uri = url_cmd.text().to_string();
+                let is_internal_origin = crate::is_privileged_archy_origin(
+                    &cur_uri,
+                    state_cmd.borrow().ext_server_port,
+                ) || ((cur_uri == "about:blank" || cur_uri.is_empty())
+                    && bar_uri.starts_with("archy://"));
+                let is_safe_web_cmd = cmd.starts_with("increment_blocked:")
+                    || cmd.starts_with("save_crop:")
+                    || cmd
+                        .strip_prefix("open_new_tab:")
+                        .map(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        .unwrap_or(false);
+
+                if !is_internal_origin && !is_safe_web_cmd {
+                    return;
+                }
+
+                if let Some(new_tab_url) = cmd.strip_prefix("open_new_tab:") {
+                    let clean_u = new_tab_url.trim();
+                    if clean_u.starts_with("http://") || clean_u.starts_with("https://") {
+                        create_tab(
+                            &win_cmd,
+                            &nb_cmd,
+                            &ntb_cmd,
+                            clean_u,
+                            &ctx_cmd,
+                            &set_cmd,
+                            state_cmd.clone(),
+                            is_fullscreen.clone(),
+                        );
+                    }
+                    return;
+                }
+
+                if let Some(num_str) = cmd.strip_prefix("increment_blocked:") {
+                    if let Ok(add) = num_str.trim().parse::<u64>() {
+                        let mut st = state_cmd.borrow_mut();
+                        st.page_ads_blocked += add;
+                        st.total_ads_blocked += add;
+                        st.save_config();
+                    }
+                    return;
+                }
+
+                if let Some(rect_str) = cmd.strip_prefix("save_crop:") {
+                    let nums: Vec<i32> = rect_str
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<i32>().ok())
+                        .collect();
+                    if nums.len() == 4 {
+                        crate::extensions::save_webview_snapshot_png(
+                            wv,
+                            &state_cmd,
+                            webkit2gtk::SnapshotRegion::Visible,
+                            Some((nums[0], nums[1], nums[2], nums[3])),
+                        );
+                    }
+                    return;
+                }
+
+                if let Some(payload) = cmd.strip_prefix("install_xpi:") {
+                    let (slug_raw, url_raw) = payload
+                        .split_once('|')
+                        .unwrap_or(("firefox_addon", payload));
+                    let slug = slug_raw.to_string();
+                    let xpi_url = url_raw.to_string();
+                    let ext_dir = state_cmd.borrow().extensions_dir.clone();
+
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let res = crate::extensions::install_xpi_from_url(&slug, &xpi_url, &ext_dir);
+                        let _ = tx.send((res, ext_dir));
+                    });
+
+                    let st_async = state_cmd.clone();
+                    let nb_async = nb_cmd.clone();
+                    let wv_async = wv.clone();
+                    let url_async = url_cmd.clone();
+                    let icon_async = icon_cmd.clone();
+                    let lbl_async = label_clone.clone();
+                    gtk::glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+                        match rx.try_recv() {
+                            Ok((Ok(installed_id), ext_dir_done)) => {
+                                {
+                                    let mut st = st_async.borrow_mut();
+                                    st.disabled_extensions.remove(&installed_id);
+                                    st.last_installed_dir = ext_dir_done;
+                                    st.rebuild_extension_cache();
+                                    st.save_config();
+                                    st.store_status_msg = Some(format!(
+                                        "Installed '{}'! Click the puzzle icon in the top bar, then click its logo to open it.",
+                                        installed_id
+                                    ));
+                                }
+                                crate::extensions::sync_all_tabs_user_content(
+                                    &nb_async,
+                                    &st_async.borrow(),
+                                );
+                                load_archy_or_web_url(
+                                    &wv_async,
+                                    &url_async,
+                                    &icon_async,
+                                    &lbl_async,
+                                    &st_async,
+                                    "archy://store",
+                                );
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Ok((Err(e), _)) => {
+                                {
+                                    let mut st = st_async.borrow_mut();
+                                    st.store_status_msg =
+                                        Some(format!("Extension install failed: {}", e));
+                                }
+                                load_archy_or_web_url(
+                                    &wv_async,
+                                    &url_async,
+                                    &icon_async,
+                                    &lbl_async,
+                                    &st_async,
+                                    "archy://store",
+                                );
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                gtk::glib::ControlFlow::Continue
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                gtk::glib::ControlFlow::Break
+                            }
+                        }
+                    });
+                    return;
+                }
+
+                let mut new_default_zoom: Option<(f64, u32)> = None;
+                let mut switched_to_4gb = false;
+                let mut browse_dl = false;
+                let mut browse_ext = false;
+                let mut dash_uri_to_load: Option<String> = None;
+                let mut target_page = url_cmd.text().to_string();
+
+                {
+                    let mut st = state_cmd.borrow_mut();
+                    st.store_status_msg = None;
+
+                    if false {
+                        unreachable!();
+                    } else if let Some(ext_id) = cmd.strip_prefix("nav_ext_options:") {
+                        let id = ext_id.trim();
+                        if let Some(ext) = st.installed_extensions.iter().find(|e| e.id == id) {
+                            if let Some(ref rel) = ext.options_rel_path {
+                                dash_uri_to_load = Some(format!(
+                                    "http://127.0.0.1:{}/ext/{}/{}",
+                                    st.ext_server_port,
+                                    id,
+                                    rel.trim_start_matches('/')
+                                ));
+                            }
+                        }
+                    } else if let Some(ext_id) = cmd.strip_prefix("open_ext_dash:") {
+                        let id = ext_id.trim();
+                        if let Some(ext) = st.installed_extensions.iter().find(|e| e.id == id) {
+                            if let Some(ref opt) = ext.options_file {
+                                if let Ok(u) = gtk::glib::filename_to_uri(opt, None) {
+                                    dash_uri_to_load = Some(u.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(url_to_del) = cmd.strip_prefix("del_history:") {
+                        st.remove_history_url(url_to_del.trim());
+                    } else if let Some(idx_str) = cmd.strip_prefix("open_dl_file:") {
+                        if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                            if let Some(rec) = st.downloads_history.get(idx) {
+                                crate::downloads::open_file_directly(&rec.path);
+                            }
+                        }
+                        return;
+                    } else if let Some(idx_str) = cmd.strip_prefix("show_dl_file:") {
+                        if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                            if let Some(rec) = st.downloads_history.get(idx) {
+                                crate::downloads::show_file_in_file_manager(&rec.path);
+                            }
+                        }
+                        return;
+                    } else if let Some(ext_id) = cmd.strip_prefix("toggle_ext:") {
+                        let id = ext_id.trim().to_string();
+                        if st.disabled_extensions.contains(&id) {
+                            st.disabled_extensions.remove(&id);
+                        } else {
+                            st.disabled_extensions.insert(id);
+                        }
+                        st.rebuild_extension_cache();
+                        target_page = "archy://extensions".to_string();
+                    } else if let Some(ext_id) = cmd.strip_prefix("remove_ext:") {
+                        let id = ext_id.trim();
+                        if !id.is_empty() && !id.contains("..") && !id.contains('/') {
+                            let target = st.extensions_dir.join(id);
+                            if target.is_dir() {
+                                let _ = std::fs::remove_dir_all(&target);
+                            } else {
+                                let _ = std::fs::remove_file(&target);
+                            }
+                            st.disabled_extensions.remove(id);
+                            st.rebuild_extension_cache();
+                        }
+                        target_page = "archy://extensions".to_string();
+                    } else if let Some(val_str) = cmd.strip_prefix("set_ram_cap:") {
+                        if let Ok(mb) = val_str.trim().parse::<u64>() {
+                            st.ram_cap_mb = mb.clamp(512, 16384);
+                        }
+                    } else if let Some(val_str) = cmd.strip_prefix("set_bare_min:") {
+                        if let Ok(mb) = val_str.trim().parse::<u64>() {
+                            st.bare_min_tab_mb = mb.clamp(150, st.ram_cap_mb);
+                        }
+                    } else if let Some(path_str) = cmd.strip_prefix("set_dl_dir:") {
+                        let trimmed = path_str.trim();
+                        if !trimmed.is_empty() {
+                            let new_path = crate::state::expand_tilde_path(&PathBuf::from(trimmed));
+                            let _ = std::fs::create_dir_all(&new_path);
+                            st.downloads_dir = new_path.clone();
+                            st.last_installed_dir = new_path;
+                        }
+                    } else if let Some(path_str) = cmd.strip_prefix("set_ext_dir:") {
+                        let trimmed = path_str.trim();
+                        if !trimmed.is_empty() {
+                            let new_path = crate::state::expand_tilde_path(&PathBuf::from(trimmed));
+                            let _ = std::fs::create_dir_all(&new_path);
+                            st.extensions_dir = new_path;
+                            st.rebuild_extension_cache();
+                        }
+                    } else if let Some(url_str) = cmd.strip_prefix("set_update_url:") {
+                        let trimmed = url_str.trim();
+                        if !trimmed.is_empty() {
+                            st.update_manifest_url = trimmed.to_string();
+                            st.update_status_text = "Update source URL saved.".to_string();
+                        }
+                    } else if cmd == "toggle_auto_update" {
+                        st.auto_check_updates = !st.auto_check_updates;
+                    } else if cmd == "check_update" {
+                        let manifest = st.update_manifest_url.clone();
+                        match crate::state::check_for_browser_update(&manifest) {
+                            Ok((remote_ver, dl_url, _notes)) => {
+                                st.last_checkin_ts = crate::state::now_unix_ms();
+                                st.latest_remote_version = Some(remote_ver.clone());
+                                st.update_download_url = dl_url;
+                                if crate::state::is_newer_version(&remote_ver, APP_VERSION) {
+                                    st.update_available = true;
+                                    st.update_status_text = format!(
+                                        "Update available: v{} (you have v{})",
+                                        remote_ver, APP_VERSION
+                                    );
+                                } else {
+                                    st.update_available = false;
+                                    st.update_status_text = format!(
+                                        "Up to date! Archy Browser v{} is the latest version.",
+                                        APP_VERSION
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                st.update_status_text = format!("Check-in failed: {}", err);
+                            }
+                        }
+                    } else if cmd == "install_update" {
+                        if let Some(ref dl_url) = st.update_download_url.clone() {
+                            let dl_dir = st.downloads_dir.clone();
+                            match crate::state::perform_self_update_install(dl_url, &dl_dir) {
+                                Ok(msg) => {
+                                    st.update_available = false;
+                                    st.update_status_text = msg;
+                                }
+                                Err(err) => {
+                                    st.update_status_text = format!("Update install failed: {}", err);
+                                }
+                            }
+                        } else {
+                            st.update_status_text =
+                                "No downloadable AppImage asset found in release manifest.".to_string();
+                        }
+                    } else if cmd == "restart_browser" {
+                        let exe = std::env::var("APPIMAGE")
+                            .ok()
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::current_exe().ok());
+                        if let Some(bin_path) = exe {
+                            let _ = std::process::Command::new(bin_path).spawn();
+                            std::process::exit(0);
+                        }
+                    } else {
+                        match cmd {
+                            "nav_store" => target_page = "archy://store".to_string(),
+                            "nav_extensions" => target_page = "archy://extensions".to_string(),
+                            "nav_settings" => target_page = "archy://settings".to_string(),
+                            "nav_history" => target_page = "archy://history".to_string(),
+                            "nav_downloads" => target_page = "archy://downloads".to_string(),
+                            "open_dl_dir" => {
+                                crate::downloads::open_folder_in_file_manager(&st.downloads_dir);
+                                return;
+                            }
+                            "open_ext_dir" => {
+                                crate::downloads::open_folder_in_file_manager(&st.extensions_dir);
+                                return;
+                            }
+                            "clear_downloads" => {
+                                st.downloads_history.clear();
+                                let _ = std::fs::remove_file(&st.downloads_file);
+                                target_page = "archy://downloads".to_string();
+                            }
+                            "browse_dl_dir" => browse_dl = true,
+                            "browse_ext_dir" => browse_ext = true,
+                            "se_google" => st.search_engine = "google".to_string(),
+                            "se_ddg" => st.search_engine = "ddg".to_string(),
+                            "se_brave" => st.search_engine = "brave".to_string(),
+                            "zoom_def_90" => {
+                                st.default_zoom_percent = 90;
+                                new_default_zoom = Some((0.90, 90));
+                            }
+                            "zoom_def_100" => {
+                                st.default_zoom_percent = 100;
+                                new_default_zoom = Some((1.00, 100));
+                            }
+                            "zoom_def_110" => {
+                                st.default_zoom_percent = 110;
+                                new_default_zoom = Some((1.10, 110));
+                            }
+                            "zoom_def_125" => {
+                                st.default_zoom_percent = 125;
+                                new_default_zoom = Some((1.25, 125));
+                            }
+                            "zoom_def_150" => {
+                                st.default_zoom_percent = 150;
+                                new_default_zoom = Some((1.50, 150));
+                            }
+                            "toggle_zoom_text" => st.zoom_text_only = !st.zoom_text_only,
+                            "ua_firefox" => st.user_agent_mode = "firefox".to_string(),
+                            "ua_chrome" => st.user_agent_mode = "chrome".to_string(),
+                            "ua_default" => st.user_agent_mode = "default".to_string(),
+                            "profile_4" => {
+                                st.active_profile_gb = 4;
+                                st.rebuild_extension_cache();
+                                switched_to_4gb = true;
+                            }
+                            "profile_8" => {
+                                st.active_profile_gb = 8;
+                                st.rebuild_extension_cache();
+                            }
+                            "profile_16" => {
+                                st.active_profile_gb = 16;
+                                st.rebuild_extension_cache();
+                            }
+                            "clear_cache" => ctx_cmd.clear_cache(),
+                            "toggle_adblock" => {
+                                st.ext_adblock = !st.ext_adblock;
+                                st.rebuild_extension_cache();
+                            }
+                            "toggle_dark" => {
+                                st.ext_dark_mode = !st.ext_dark_mode;
+                                st.rebuild_extension_cache();
+                            }
+                            "toggle_third_party_cookies" => {
+                                st.block_third_party_cookies = !st.block_third_party_cookies
+                            }
+                            "toggle_autoplay" => {
+                                st.autoplay_requires_gesture = !st.autoplay_requires_gesture
+                            }
+                            "clear_cookies" => {
+                                let _ = std::fs::remove_file(&st.cookie_file);
+                                ctx_cmd.clear_cache();
+                            }
+                            "clear_bookmarks" => {
+                                st.bookmarks_cache.clear();
+                                let _ = std::fs::remove_file(&st.bookmarks_file);
+                            }
+                            "clear_history" => {
+                                st.history_cache.clear();
+                                let _ = std::fs::remove_file(&st.history_file);
+                            }
+                            "toggle_js" => st.enable_js = !st.enable_js,
+                            "toggle_webgl" => st.enable_webgl = !st.enable_webgl,
+                            "toggle_scroll" => st.enable_smooth_scroll = !st.enable_smooth_scroll,
+                            "toggle_audio" => st.enable_webaudio = !st.enable_webaudio,
+                            "toggle_devtools" => st.enable_devtools = !st.enable_devtools,
+                            _ => {}
+                        }
+                    }
+                    st.save_config();
+                }
+
+                crate::extensions::sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+
+                if let Some(dash_uri) = dash_uri_to_load {
+                    wv.load_uri(&dash_uri);
+                    return;
+                }
+
+                if browse_dl {
+                    let cur = state_cmd.borrow().downloads_dir.clone();
+                    if let Some(chosen) =
+                        pick_folder_dialog(&win_cmd, "Select Downloads / Install Location", &cur)
+                    {
+                        let mut st = state_cmd.borrow_mut();
+                        let _ = std::fs::create_dir_all(&chosen);
+                        st.downloads_dir = chosen.clone();
+                        st.last_installed_dir = chosen;
+                        st.save_config();
+                    }
+                }
+
+                if browse_ext {
+                    let cur = state_cmd.borrow().extensions_dir.clone();
+                    if let Some(chosen) =
+                        pick_folder_dialog(&win_cmd, "Select Extensions Install Location", &cur)
+                    {
+                        let mut st = state_cmd.borrow_mut();
+                        let _ = std::fs::create_dir_all(&chosen);
+                        st.extensions_dir = chosen;
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                    }
+                    crate::extensions::sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                }
+
+                if switched_to_4gb {
+                    crate::ram::suspend_background_tabs(&nb_cmd, nb_cmd.current_page(), &state_cmd);
+                    ctx_cmd.clear_cache();
+                }
+                enforce_tab_and_ram_limits(&nb_cmd, &ntb_cmd, &state_cmd, &ctx_cmd, &set_cmd);
+                if let Some((z, pct)) = new_default_zoom {
+                    update_zoom(wv, &z_btn_cmd, z, pct);
+                }
+
+                if !target_page.starts_with("archy://") {
+                    target_page = "archy://settings".to_string();
+                }
+                load_archy_or_web_url(
+                    wv,
+                    &url_cmd,
+                    &icon_cmd,
+                    &label_clone,
+                    &state_cmd,
+                    &target_page,
+                );
+            } else {
+                label_clone.set_text(t);
+                if let Some(uri) = wv.uri() {
+                    let u = uri.as_str();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        let mut st = state_cmd.borrow_mut();
+                        if let Some(last) = st.history_cache.last_mut() {
+                            if last.url == u && !t.is_empty() {
+                                last.title = t.replace('|', "-");
+                                st.save_history_to_disk();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let wv_back = webview.clone();
+    back_btn.connect_clicked(move |_| {
+        if wv_back.can_go_back() {
+            wv_back.go_back();
+        }
+    });
+
+    let wv_fwd = webview.clone();
+    fwd_btn.connect_clicked(move |_| {
+        if wv_fwd.can_go_forward() {
+            wv_fwd.go_forward();
+        }
+    });
+
+    let wv_reload = webview.clone();
+    let url_reload = url_entry.clone();
+    let icon_reload = tab_icon.clone();
+    let lbl_reload = label.clone();
+    let state_reload = state.clone();
+    reload_btn.connect_clicked(move |_| {
+        reload_tab_safely(
+            &wv_reload,
+            &url_reload,
+            &icon_reload,
+            &lbl_reload,
+            &state_reload,
+        );
+    });
+
+    let wv_settings = webview.clone();
+    let url_settings = url_entry.clone();
+    let state_settings = state.clone();
+    let icon_settings = tab_icon.clone();
+    let lbl_settings = label.clone();
+    settings_btn.connect_clicked(move |_| {
+        load_archy_or_web_url(
+            &wv_settings,
+            &url_settings,
+            &icon_settings,
+            &lbl_settings,
+            &state_settings,
+            "archy://settings",
+        );
+    });
+
+    let nb_close = notebook.clone();
+    let ntb_close = new_tab_btn.clone();
+    let page_close = page_box.clone();
+    let ctx_close = context.clone();
+    let set_close = settings.clone();
+    let state_close = state.clone();
+    let wv_close = webview.clone();
+    let url_close = url_entry.clone();
+    close_btn.connect_clicked(move |_| {
+        let closing_url = url_close.text().to_string();
+        if !closing_url.is_empty() && closing_url != "archy://start" {
+            state_close.borrow_mut().closed_tabs.push(closing_url);
+        }
+        wv_close.load_uri("about:blank");
+        if let Some(idx) = nb_close.page_num(&page_close) {
+            state_close.borrow_mut().suspended_tabs.remove(&idx);
+            nb_close.remove_page(Some(idx));
+            if state_close.borrow().active_profile_gb <= 4 {
+                ctx_close.clear_cache();
+            }
+            enforce_tab_and_ram_limits(
+                &nb_close,
+                &ntb_close,
+                &state_close,
+                &ctx_close,
+                &set_close,
+            );
+        }
+    });
+
+    notebook.set_current_page(Some(index));
+}

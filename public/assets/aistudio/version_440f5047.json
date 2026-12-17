@@ -1,0 +1,5 @@
+{
+  "version": "1.2.2",
+  "download_url": "https://example.com/releases/Archy-x86_64.AppImage",
+  "notes": "v1.2.2: Fixed YouTube/Google script blocking from $-modified filter rules, added target=_blank/window.open tab support, and forced GPU compositing in 4GB mode."
+}

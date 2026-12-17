@@ -1,0 +1,1880 @@
+use gtk::prelude::*;
+use gtk::{Box as GtkBox, Button, Entry, Image, Label, Notebook, Popover};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use webkit2gtk::{
+    Settings, SnapshotOptions, SnapshotRegion, UserContentInjectedFrames, UserContentManagerExt,
+    UserScript, UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebContext, WebView,
+    WebViewExt,
+};
+
+use crate::state::{
+    base64_encode, badge_btn, extract_domain, html_escape, BrowserState, InstalledExtension,
+    UA_FIREFOX_LINUX,
+};
+use crate::tabs::{load_archy_or_web_url, reload_tab_safely};
+
+pub const DOCUMENT_START_FIREWALL_JS: &str = include_str!("inject/firewall.js");
+pub const COSMETIC_ADBLOCK_CSS: &str = include_str!("inject/cosmetic_adblock.css");
+pub const WEBEXT_POLYFILL_JS: &str = include_str!("inject/webext_polyfill.js");
+pub const ELEMENT_PICKER_JS: &str = include_str!("inject/element_picker.js");
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
+}
+
+fn merge_json_objects(base_raw: &str, patch_raw: &str) -> String {
+    fn parse_flat_json_pairs(src: &str) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let trimmed = src.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or("")
+            .trim();
+        if inner.is_empty() {
+            return pairs;
+        }
+
+        let chars: Vec<char> = inner.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
+                i += 1;
+            }
+            if i >= chars.len() || chars[i] != '"' {
+                break;
+            }
+            i += 1;
+            let mut key = String::new();
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    key.push(chars[i]);
+                    key.push(chars[i + 1]);
+                    i += 2;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    key.push(chars[i]);
+                    i += 1;
+                }
+            }
+            while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ':') {
+                i += 1;
+            }
+            let val_start = i;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if in_str {
+                    if c == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if c == '"' {
+                    in_str = true;
+                } else if c == '{' || c == '[' {
+                    depth += 1;
+                } else if c == '}' || c == ']' {
+                    depth -= 1;
+                } else if c == ',' && depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            let raw_val: String = chars[val_start..i].iter().collect();
+            let clean_val = raw_val.trim().to_string();
+            if !key.is_empty() && !clean_val.is_empty() {
+                pairs.retain(|(k, _)| k != &key);
+                pairs.push((key, clean_val));
+            }
+        }
+        pairs
+    }
+
+    let mut merged = parse_flat_json_pairs(base_raw);
+    let updates = parse_flat_json_pairs(patch_raw);
+    for (k, v) in updates {
+        merged.retain(|(ek, _)| ek != &k);
+        merged.push((k, v));
+    }
+
+    let body: Vec<String> = merged
+        .into_iter()
+        .map(|(k, v)| format!("\"{}\":{}", k, v))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+fn handle_extension_http_client(
+    mut stream: TcpStream,
+    extensions_dir: &PathBuf,
+    storage_dir: &PathBuf,
+    storage_lock: &Arc<Mutex<()>>,
+    port: u16,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let mut buf = [0u8; 8192];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+
+    let req_head = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let full_target = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    for line in req_head.lines() {
+        if let Some((h, v)) = line.split_once(':') {
+            if h.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    let header_end = req_head.find("\r\n\r\n").map(|idx| idx + 4).unwrap_or(n);
+    let mut body_bytes = Vec::new();
+    if header_end < n {
+        body_bytes.extend_from_slice(&buf[header_end..n]);
+    }
+    while body_bytes.len() < content_length && body_bytes.len() < 1_048_576 {
+        let mut extra = [0u8; 4096];
+        match stream.read(&mut extra) {
+            Ok(m) if m > 0 => body_bytes.extend_from_slice(&extra[..m]),
+            _ => break,
+        }
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+
+    let (raw_path, raw_query) = full_target.split_once('?').unwrap_or((full_target, ""));
+    let query_map = parse_query_params(raw_query);
+
+    let cors_headers = format!("Access-Control-Allow-Origin: http://127.0.0.1:{}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nX-Content-Type-Options: nosniff\r\n", port);
+
+    if method == "OPTIONS" {
+        let resp = format!("HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\n\r\n", cors_headers);
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if raw_path.starts_with("/__archy_api/") {
+        let _guard = storage_lock.lock().unwrap();
+        let _ = fs::create_dir_all(storage_dir);
+        let ext_id = query_map
+            .get("ext")
+            .cloned()
+            .unwrap_or_else(|| "shared".to_string())
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>();
+        let area = query_map
+            .get("area")
+            .cloned()
+            .unwrap_or_else(|| "local".to_string())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        let store_file = storage_dir.join(format!("{}_{}.json", ext_id, area));
+
+        if raw_path == "/__archy_api/storage" && method == "GET" {
+            let json_out = fs::read_to_string(&store_file).unwrap_or_else(|_| "{}".to_string());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                cors_headers,
+                json_out.len(),
+                json_out
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        } else if raw_path == "/__archy_api/storage" && method == "POST" {
+            let existing = fs::read_to_string(&store_file).unwrap_or_else(|_| "{}".to_string());
+            let merged = merge_json_objects(&existing, &body_str);
+            let _ = fs::write(&store_file, &merged);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                cors_headers
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        } else if raw_path == "/__archy_api/storage_clear" && method == "POST" {
+            let _ = fs::write(&store_file, "{}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                cors_headers
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        } else if raw_path == "/__archy_api/storage_remove" && method == "POST" {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                cors_headers
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+    }
+
+    if let Some(rest) = raw_path.strip_prefix("/ext/") {
+        let decoded_rest = percent_decode(rest);
+        let mut rel_clean = PathBuf::new();
+        for comp in Path::new(&decoded_rest).components() {
+            if let Component::Normal(os) = comp {
+                rel_clean.push(os);
+            }
+        }
+
+        let ext_id = rel_clean
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("shared")
+            .to_string();
+
+        let full_file = extensions_dir.join(&rel_clean);
+        if full_file.is_file() {
+            let mime = guess_mime_type(&full_file);
+            if mime.starts_with("text/html") {
+                if let Ok(mut html) = fs::read_to_string(&full_file) {
+                    let inject_head = format!(
+                        r#"<script>window.__archyExtServerPort={port};window.__archyCurrentExtId="{ext_id}";</script><script>{polyfill}</script>"#,
+                        port = port,
+                        ext_id = ext_id,
+                        polyfill = WEBEXT_POLYFILL_JS
+                    );
+                    let ext_prefix = format!("/ext/{}/", ext_id);
+                    html = html
+                        .replace("href=\"/", &format!("href=\"{}", ext_prefix))
+                        .replace("src=\"/", &format!("src=\"{}", ext_prefix))
+                        .replace("href='/", &format!("href='{}", ext_prefix))
+                        .replace("src='/", &format!("src='{}", ext_prefix));
+
+                    if let Some(head_pos) = html.find("<head>") {
+                        html.insert_str(head_pos + 6, &inject_head);
+                    } else if let Some(html_pos) = html.find("<html") {
+                        if let Some(gt) = html[html_pos..].find('>') {
+                            html.insert_str(html_pos + gt + 1, &format!("<head>{}</head>", inject_head));
+                        }
+                    } else {
+                        html = format!("{}{}", inject_head, html);
+                    }
+
+                    let bytes = html.as_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n{}Content-Type: {}\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                        cors_headers,
+                        mime,
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(bytes);
+                    return;
+                }
+            } else if let Ok(bytes) = fs::read(&full_file) {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{}Content-Type: {}\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                    cors_headers,
+                    mime,
+                    bytes.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&bytes);
+                return;
+            }
+        }
+    }
+
+    let not_found = b"404 Not Found";
+    let resp = format!(
+        "HTTP/1.1 404 Not Found\r\n{}Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+        cors_headers,
+        not_found.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(not_found);
+}
+
+pub fn start_local_extension_server(extensions_dir: PathBuf, storage_dir: PathBuf) -> u16 {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return 0,
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let storage_lock = Arc::new(Mutex::new(()));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let ext_dir = extensions_dir.clone();
+            let st_dir = storage_dir.clone();
+            let lock = storage_lock.clone();
+            thread::spawn(move || {
+                handle_extension_http_client(stream, &ext_dir, &st_dir, &lock, port);
+            });
+        }
+    });
+
+    port
+}
+
+pub fn file_to_data_uri(path: &PathBuf) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime = if ext == "svg" {
+        "image/svg+xml"
+    } else if ext == "jpg" || ext == "jpeg" {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    Some(format!("data:{};base64,{}", mime, base64_encode(&bytes)))
+}
+
+pub fn default_shield_data_uri() -> String {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><path fill='#800000' d='M32 4L8 14v18c0 16.5 10.2 31.3 24 36 13.8-4.7 24-19.5 24-36V14L32 4z'/><text x='32' y='41' font-family='system-ui,sans-serif' font-size='22' font-weight='bold' fill='#ffffff' text-anchor='middle'>uO</text></svg>";
+    format!("data:image/svg+xml;base64,{}", base64_encode(svg.as_bytes()))
+}
+
+pub fn load_archy_logo_data_uri() -> String {
+    if let Ok(cwd) = env::current_dir() {
+        let local_logo = cwd.join("archy-logo.png");
+        if let Some(uri) = file_to_data_uri(&local_logo) {
+            return uri;
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/me".to_string());
+    let sys_logo = PathBuf::from(format!(
+        "{}/.local/share/icons/hicolor/256x256/apps/archy-logo.png",
+        home
+    ));
+    if let Some(uri) = file_to_data_uri(&sys_logo) {
+        return uri;
+    }
+    default_shield_data_uri()
+}
+
+pub fn install_xpi_from_url(
+    slug_hint: &str,
+    url: &str,
+    extensions_dir: &PathBuf,
+) -> Result<String, String> {
+    let clean_slug: String = slug_hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder_name = if clean_slug.trim_matches('_').is_empty() {
+        url.split('/')
+            .last()
+            .unwrap_or("firefox_addon")
+            .split('?')
+            .next()
+            .unwrap_or("firefox_addon")
+            .trim_end_matches(".xpi")
+            .replace('.', "_")
+    } else {
+        clean_slug
+    };
+
+    let _ = fs::create_dir_all(extensions_dir);
+    let target_dir = extensions_dir.join(&folder_name);
+    let tmp_xpi = extensions_dir.join(format!(".tmp_{}.xpi", folder_name));
+
+    let status = Command::new("curl")
+        .args(["-sL", "-A", UA_FIREFOX_LINUX, url, "-o"])
+        .arg(&tmp_xpi)
+        .status()
+        .map_err(|e| format!("curl error: {}", e))?;
+
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_xpi);
+        return Err("Failed to download .xpi file".to_string());
+    }
+
+    let _ = fs::create_dir_all(&target_dir);
+    let unzip_status = Command::new("unzip")
+        .args(["-q", "-o"])
+        .arg(&tmp_xpi)
+        .arg("-d")
+        .arg(&target_dir)
+        .status()
+        .map_err(|e| format!("unzip error: {}", e))?;
+
+    let _ = fs::remove_file(&tmp_xpi);
+
+    if !unzip_status.success() {
+        return Err("Failed to unpack .xpi archive".to_string());
+    }
+
+    Ok(folder_name)
+}
+
+pub fn unpack_local_xpi_files(dir: &PathBuf) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("xpi") {
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("addon")
+                            .to_string();
+                        let out_dir = dir.join(&stem);
+                        let _ = fs::create_dir_all(&out_dir);
+                        let _ = Command::new("unzip")
+                            .args(["-q", "-o"])
+                            .arg(&path)
+                            .arg("-d")
+                            .arg(&out_dir)
+                            .status();
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
+    let pattern = format!("\"{}\"", field);
+    let pos = json.find(&pattern)?;
+    let after_key = &json[pos + pattern.len()..];
+    let colon_pos = after_key.find(':')?;
+    let after_colon = after_key[colon_pos + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after_colon[1..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                        }
+                    }
+                }
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_array_strings(section: &str, key: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let pattern = format!("\"{}\"", key);
+    let mut search_slice = section;
+
+    while let Some(pos) = search_slice.find(&pattern) {
+        let after_key = &search_slice[pos + pattern.len()..];
+        if let Some(bracket_start) = after_key.find('[') {
+            let inside = &after_key[bracket_start + 1..];
+            if let Some(bracket_end) = inside.find(']') {
+                let array_body = &inside[..bracket_end];
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut current = String::new();
+                for ch in array_body.chars() {
+                    if escaped {
+                        current.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        if in_quotes {
+                            let trimmed = current.trim().to_string();
+                            if !trimmed.is_empty() && !results.contains(&trimmed) {
+                                results.push(trimmed);
+                            }
+                            current.clear();
+                            in_quotes = false;
+                        } else {
+                            in_quotes = true;
+                        }
+                    } else if in_quotes {
+                        current.push(ch);
+                    }
+                }
+                search_slice = &inside[bracket_end + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    results
+}
+
+fn find_extension_icon_file(dir: &PathBuf, manifest_raw: &str) -> Option<PathBuf> {
+    for key in ["64", "48", "128", "96", "32", "16", "default_icon"] {
+        if let Some(rel) = extract_json_string_field(manifest_raw, key) {
+            let candidate = dir.join(rel.trim_start_matches('/'));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let common_icons = [
+        "img/icon_64.png",
+        "img/icon_128.png",
+        "img/icon_48.png",
+        "img/icon_32.png",
+        "img/icon_16.png",
+        "img/ublock.svg",
+        "icons/icon-64.png",
+        "icons/icon-48.png",
+        "icons/icon-128.png",
+        "icons/64.png",
+        "icons/48.png",
+        "icons/128.png",
+        "icons/icon.png",
+        "icons/icon.svg",
+        "icon.png",
+        "icon64.png",
+        "icon48.png",
+        "icon128.png",
+        "logo.png",
+    ];
+    for rel in &common_icons {
+        let candidate = dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    for sub in [dir.clone(), dir.join("img"), dir.join("icons"), dir.join("images")] {
+        if let Ok(entries) = fs::read_dir(sub) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg") {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_extension_options_rel(dir: &PathBuf, manifest_raw: &str) -> Option<String> {
+    if let Some(p) = extract_json_string_field(manifest_raw, "options_page") {
+        let clean = p.trim_start_matches('/').to_string();
+        if dir.join(&clean).is_file() {
+            return Some(clean);
+        }
+    }
+    if let Some(opt_pos) = manifest_raw.find("\"options_ui\"") {
+        let slice = &manifest_raw[opt_pos..];
+        if let Some(p) = extract_json_string_field(slice, "page") {
+            let clean = p.trim_start_matches('/').to_string();
+            if dir.join(&clean).is_file() {
+                return Some(clean);
+            }
+        }
+    }
+    for rel in [
+        "dashboard.html",
+        "options.html",
+        "html/options.html",
+        "settings.html",
+        "options/options.html",
+    ] {
+        if dir.join(rel).is_file() {
+            return Some(rel.to_string());
+        }
+    }
+    None
+}
+
+fn find_extension_popup_rel(dir: &PathBuf, manifest_raw: &str) -> Option<String> {
+    if let Some(p) = extract_json_string_field(manifest_raw, "default_popup") {
+        let clean = p.trim_start_matches('/').to_string();
+        if dir.join(&clean).is_file() {
+            return Some(clean);
+        }
+    }
+    for rel in [
+        "popup.html",
+        "html/popup.html",
+        "popup/popup.html",
+        "browser_action/popup.html",
+    ] {
+        if dir.join(rel).is_file() {
+            return Some(rel.to_string());
+        }
+    }
+    None
+}
+
+pub fn is_valid_filter_hostname(host: &str) -> bool {
+    if host.len() < 4 || host.len() > 75 || !host.contains('.') {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    let clean = host.trim_start_matches("www.");
+    // Never block core functional domains or CDNs required by YouTube, Google, or Archy Store
+    const SAFE_HOSTS: &[&str] = &[
+        "youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "ytimg.com",
+        "s.ytimg.com",
+        "i.ytimg.com",
+        "googlevideo.com",
+        "youtube-nocookie.com",
+        "google.com",
+        "accounts.google.com",
+        "apis.google.com",
+        "gstatic.com",
+        "fonts.gstatic.com",
+        "googleapis.com",
+        "fonts.googleapis.com",
+        "googleusercontent.com",
+        "ggpht.com",
+        "github.com",
+        "githubusercontent.com",
+        "addons.mozilla.org",
+    ];
+    if SAFE_HOSTS.iter().any(|&safe| clean == safe) {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+fn collect_extension_filter_domains(dir: &PathBuf, domains_out: &mut HashSet<String>) {
+    if domains_out.len() >= 12000 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_extension_filter_domains(&path, domains_out);
+            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("txt") {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        for line in content.lines() {
+                            if domains_out.len() >= 12000 {
+                                break;
+                            }
+                            let l = line.trim();
+                            if l.is_empty() || l.starts_with('!') || l.starts_with('#') || l.starts_with('[') || l.starts_with("@@") {
+                                continue;
+                            }
+                            if let Some(rest) = l.strip_prefix("||") {
+                                if let Some(caret_idx) = rest.find('^') {
+                                    let after_caret = rest[caret_idx + 1..].trim();
+                                    // Only accept pure domain-level blocks (`||ad.example.com^`),
+                                    // skipping `$removeparam`, `$csp`, `$script`, `$domain=`, etc.
+                                    if !after_caret.is_empty() {
+                                        continue;
+                                    }
+                                    let host = rest[..caret_idx].trim().to_ascii_lowercase();
+                                    if is_valid_filter_hostname(&host) {
+                                        domains_out.insert(host);
+                                    }
+                                }
+                            } else if let Some(rest) = l.strip_prefix("0.0.0.0 ").or_else(|| l.strip_prefix("127.0.0.1 ")) {
+                                let host = rest.split_whitespace().next().unwrap_or("").trim().to_ascii_lowercase();
+                                if host != "0.0.0.0" && host != "localhost" && is_valid_filter_hostname(&host) {
+                                    domains_out.insert(host);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_files_fallback(dir: &PathBuf, js_out: &mut String, css_out: &mut String) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files_fallback(&path, js_out, css_out);
+            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if fname.contains("background")
+                    || fname.contains("options")
+                    || fname.contains("popup")
+                    || fname.contains("worker")
+                    || fname.contains("dashboard")
+                {
+                    continue;
+                }
+                if ext.eq_ignore_ascii_case("js") {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        js_out.push_str(&format!(
+                            "(function(){{try{{{}\n}}catch(e){{}}}})();\n",
+                            content
+                        ));
+                    }
+                } else if ext.eq_ignore_ascii_case("css") {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        css_out.push_str(&content);
+                        css_out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn load_webextension_package(
+    dir: &PathBuf,
+    default_name: &str,
+    filter_domains: &mut HashSet<String>,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<PathBuf>,
+    Option<String>,
+    Option<String>,
+) {
+    let manifest_path = dir.join("manifest.json");
+    let mut display_name = default_name.to_string();
+    let mut description = String::from("Active WebExtension content filter and script engine.");
+    let mut version = String::from("1.0");
+    let mut js_out = String::new();
+    let mut css_out = String::new();
+    let icon_file;
+    let mut options_rel = None;
+    let mut popup_rel = None;
+
+    collect_extension_filter_domains(dir, filter_domains);
+
+    if let Ok(manifest_raw) = fs::read_to_string(&manifest_path) {
+        if let Some(name) = extract_json_string_field(&manifest_raw, "name") {
+            if !name.starts_with("__MSG_") && !name.trim().is_empty() {
+                display_name = name;
+            }
+        }
+        if display_name.starts_with("__MSG_") || display_name == default_name {
+            if let Some(short_name) = extract_json_string_field(&manifest_raw, "short_name") {
+                if !short_name.starts_with("__MSG_") && !short_name.trim().is_empty() {
+                    display_name = short_name;
+                }
+            }
+        }
+        if let Some(ver) = extract_json_string_field(&manifest_raw, "version") {
+            if !ver.trim().is_empty() {
+                version = ver;
+            }
+        }
+        if let Some(desc) = extract_json_string_field(&manifest_raw, "description") {
+            if !desc.starts_with("__MSG_") && !desc.trim().is_empty() {
+                description = desc;
+            }
+        }
+
+        icon_file = find_extension_icon_file(dir, &manifest_raw);
+        options_rel = find_extension_options_rel(dir, &manifest_raw);
+        popup_rel = find_extension_popup_rel(dir, &manifest_raw);
+
+        if let Some(cs_pos) = manifest_raw.find("\"content_scripts\"") {
+            let cs_section = &manifest_raw[cs_pos..];
+            let js_rel_paths = extract_json_array_strings(cs_section, "js");
+            let css_rel_paths = extract_json_array_strings(cs_section, "css");
+
+            for rel in &js_rel_paths {
+                let clean_rel = rel.trim_start_matches('/');
+                let full_path = dir.join(clean_rel);
+                if let Ok(code) = fs::read_to_string(&full_path) {
+                    js_out.push_str(&format!(
+                        "(function(){{try{{{}\n}}catch(e){{}}}})();\n",
+                        code
+                    ));
+                }
+            }
+
+            for rel in &css_rel_paths {
+                let clean_rel = rel.trim_start_matches('/');
+                let full_path = dir.join(clean_rel);
+                if let Ok(style) = fs::read_to_string(&full_path) {
+                    css_out.push_str(&style);
+                    css_out.push('\n');
+                }
+            }
+        }
+    } else {
+        icon_file = find_extension_icon_file(dir, "");
+    }
+
+    if js_out.is_empty() && css_out.is_empty() {
+        collect_files_fallback(dir, &mut js_out, &mut css_out);
+    }
+
+    let icon_data_uri = icon_file
+        .as_ref()
+        .and_then(file_to_data_uri)
+        .unwrap_or_else(default_shield_data_uri);
+
+    let options_file = options_rel.as_ref().map(|r| dir.join(r));
+    (
+        display_name,
+        description,
+        version,
+        js_out,
+        css_out,
+        icon_data_uri,
+        options_file,
+        popup_rel,
+        options_rel,
+    )
+}
+
+impl BrowserState {
+    pub fn rebuild_extension_cache(&mut self) {
+        unpack_local_xpi_files(&self.extensions_dir);
+
+        let mut ext_list = Vec::new();
+        let mut custom_js = String::new();
+        let mut custom_css = String::new();
+        let mut extra_filter_domains: HashSet<String> = HashSet::new();
+
+        if let Ok(entries) = fs::read_dir(&self.extensions_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                if fname.starts_with('.') {
+                    continue;
+                }
+
+                let is_enabled = !self.disabled_extensions.contains(&fname);
+
+                if path.is_dir() {
+                    let mut pkg_domains = HashSet::new();
+                    let (
+                        title,
+                        desc,
+                        ver,
+                        pkg_js,
+                        pkg_css,
+                        icon_data_uri,
+                        options_file,
+                        popup_rel_path,
+                        options_rel_path,
+                    ) = load_webextension_package(&path, &fname, &mut pkg_domains);
+                    ext_list.push(InstalledExtension {
+                        id: fname.clone(),
+                        display_name: title,
+                        description: desc,
+                        version: ver,
+                        kind: "Firefox Extension (.xpi)".to_string(),
+                        enabled: is_enabled,
+                        icon_data_uri,
+                        options_file,
+                        popup_rel_path,
+                        options_rel_path,
+                    });
+                    if is_enabled {
+                        let lower_id = fname.to_ascii_lowercase();
+                        if !lower_id.contains("ublock") {
+                            let safe_id = fname.replace('"', "");
+                            custom_js.push_str(&format!(
+                                "(function(browser, chrome){{try{{\n{}\n}}catch(e){{}}}})(window.__archyCreateExtAPI ? window.__archyCreateExtAPI(\"{}\") : window.browser, window.__archyCreateExtAPI ? window.__archyCreateExtAPI(\"{}\") : window.chrome);\n",
+                                pkg_js, safe_id, safe_id
+                            ));
+                        }
+                        custom_css.push_str(&pkg_css);
+                        extra_filter_domains.extend(pkg_domains);
+                    }
+                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("js") {
+                        ext_list.push(InstalledExtension {
+                            id: fname.clone(),
+                            display_name: fname.clone(),
+                            description: "Custom UserScript".to_string(),
+                            version: "1.0".to_string(),
+                            kind: "UserScript (.js)".to_string(),
+                            enabled: is_enabled,
+                            icon_data_uri: default_shield_data_uri(),
+                            options_file: None,
+                            popup_rel_path: None,
+                            options_rel_path: None,
+                        });
+                        if is_enabled {
+                            if let Ok(content) = fs::read_to_string(&path) {
+                                custom_js.push_str(&format!(
+                                    "(function(){{try{{{}\n}}catch(e){{}}}})();\n",
+                                    content
+                                ));
+                            }
+                        }
+                    } else if ext.eq_ignore_ascii_case("css") {
+                        ext_list.push(InstalledExtension {
+                            id: fname.clone(),
+                            display_name: fname.clone(),
+                            description: "Custom UserStyle".to_string(),
+                            version: "1.0".to_string(),
+                            kind: "UserStyle (.css)".to_string(),
+                            enabled: is_enabled,
+                            icon_data_uri: default_shield_data_uri(),
+                            options_file: None,
+                            popup_rel_path: None,
+                            options_rel_path: None,
+                        });
+                        if is_enabled {
+                            if let Ok(content) = fs::read_to_string(&path) {
+                                custom_css.push_str(&content);
+                                custom_css.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let any_enabled_adblock_ext = ext_list.iter().any(|e| {
+            e.enabled
+                && (e.id.to_ascii_lowercase().contains("ublock")
+                    || e.id.to_ascii_lowercase().contains("adblock")
+                    || e.id.to_ascii_lowercase().contains("adguard")
+                    || e.display_name.to_ascii_lowercase().contains("ublock")
+                    || e.display_name.to_ascii_lowercase().contains("adblock"))
+        });
+
+        self.installed_extensions = ext_list;
+
+        let blocking_active = self.ext_adblock || any_enabled_adblock_ext;
+
+        let mut doc_start = format!(
+            "window.__archyExtServerPort = {};\n{}",
+            self.ext_server_port, WEBEXT_POLYFILL_JS
+        );
+        if blocking_active {
+            let wl_array: Vec<String> = self
+                .whitelisted_hosts
+                .iter()
+                .map(|h| format!("\"{}\"", h.replace('"', "")))
+                .collect();
+            doc_start.push_str(&format!(
+                "window.__archyWhitelistedHosts = [{}];\n",
+                wl_array.join(",")
+            ));
+
+            if !extra_filter_domains.is_empty() {
+                let extra_arr: Vec<String> = extra_filter_domains
+                    .iter()
+                    .take(12000)
+                    .filter(|d| is_valid_filter_hostname(d))
+                    .map(|d| format!("\"{}\"", d.replace('"', "")))
+                    .collect();
+                doc_start.push_str(&format!(
+                    "window.__archyExtraBlockedDomains = [{}];\n",
+                    extra_arr.join(",")
+                ));
+            }
+            doc_start.push_str(DOCUMENT_START_FIREWALL_JS);
+        }
+        self.cached_doc_start_js = doc_start;
+
+        let mut css = String::new();
+        if blocking_active {
+            css.push_str(COSMETIC_ADBLOCK_CSS);
+        }
+        if self.block_cookie_walls {
+            css.push_str(
+                "[id*=\"cookie-banner\"],[class*=\"cookie-banner\"],[id*=\"cookie-consent\"],[class*=\"cookie-consent\"],[id^=\"onetrust-consent\"],.fc-consent-root{display:none !important;}",
+            );
+        }
+        if self.ext_dark_mode {
+            css.push_str(
+                "html{filter:invert(0.92) hue-rotate(180deg) !important;background:#111 !important;}img,video,picture,canvas,iframe{filter:invert(1) hue-rotate(180deg) !important;}",
+            );
+        }
+        css.push_str(&custom_css);
+        self.cached_user_css = css.clone();
+
+        let mut body_js = format!(
+            "window.__archyExtServerPort = {};\n{}",
+            self.ext_server_port, WEBEXT_POLYFILL_JS
+        );
+        body_js.push_str(
+            r##"
+            if (location.hostname.indexOf('addons.mozilla.org') !== -1 && !window.__archyAmoBridge) {
+                window.__archyAmoBridge = true;
+                document.addEventListener('click', function(e) {
+                    var a = e.target.closest('a.AMInstallButton-button, a[href*=".xpi"]');
+                    if (a) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (a.href && a.href.indexOf('.xpi') !== -1) {
+                            var slug = location.pathname.split('/addon/')[1] ? location.pathname.split('/addon/')[1].split('/')[0] : 'firefox_addon';
+                            document.title = 'ARCHY_CMD:install_xpi:' + slug + '|' + a.href;
+                            return;
+                        }
+                        var m = location.pathname.match(/\/addon\/([^\/]+)/);
+                        if (m && m[1]) {
+                            fetch('https://addons.mozilla.org/api/v5/addons/addon/' + m[1] + '/')
+                                .then(r => r.json())
+                                .then(d => {
+                                    if (d && d.current_version && d.current_version.file && d.current_version.file.url) {
+                                        document.title = 'ARCHY_CMD:install_xpi:' + m[1] + '|' + d.current_version.file.url;
+                                    }
+                                });
+                        }
+                    }
+                }, true);
+            }
+            "##,
+        );
+
+        if self.active_profile_gb <= 4 {
+            body_js.push_str(
+                "document.querySelectorAll('img').forEach(function(i){i.loading='lazy';i.decoding='async';});\n",
+            );
+        }
+
+        if blocking_active {
+            body_js.push_str(
+                r##"
+                if(!window.__archyAdTimer){
+                    let reported = 0;
+                    window.__archyAdTimer=setInterval(function(){
+                        var s=document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');
+                        if(s){s.click();}
+                        var v=document.querySelector('.ad-showing video');
+                        if(v&&!isNaN(v.duration)&&v.duration>0){v.currentTime=v.duration;}
+                        var ads=document.querySelectorAll('.adbox,.banner_ads,.adsbox,.textads,iframe[src*="ads"],iframe[id*="google_ads"],[id^="div-gpt-ad"],.adsbygoogle,ytd-display-ad-renderer');
+                        if(ads.length > reported){
+                            let diff = ads.length - reported;
+                            reported = ads.length;
+                            document.title = 'ARCHY_CMD:increment_blocked:' + diff;
+                        }
+                    },1000);
+                }
+                "##,
+            );
+        }
+
+        body_js.push_str(&custom_js);
+
+        if !css.is_empty() {
+            let css_b64 = base64_encode(css.as_bytes());
+            body_js.push_str(&format!(
+                "(function(){{var s=document.getElementById('__archy_css');if(!s){{s=document.createElement('style');s.id='__archy_css';(document.head||document.documentElement).appendChild(s);}}s.textContent=atob('{}');}})();",
+                css_b64
+            ));
+        }
+
+        let wrapped = format!(
+            "(function(){{if(window.__archyInjected){{return;}}window.__archyInjected=true;try{{{}}}catch(e){{}}}})();",
+            body_js
+        );
+        let encoded = base64_encode(wrapped.as_bytes());
+        self.cached_injection_uri = Some(format!(
+            "javascript:(function(){{try{{eval(atob('{}'));}}catch(e){{}}}})();void(0);",
+            encoded
+        ));
+    }
+}
+
+pub fn sync_webview_user_content(webview: &WebView, state: &BrowserState) {
+    if let Some(ucm) = webview.user_content_manager() {
+        ucm.remove_all_scripts();
+        ucm.remove_all_style_sheets();
+
+        let web_only_allow = ["http://*/*", "https://*/*"];
+
+        if !state.cached_user_css.is_empty() {
+            let sheet = UserStyleSheet::new(
+                &state.cached_user_css,
+                UserContentInjectedFrames::AllFrames,
+                UserStyleLevel::User,
+                &web_only_allow,
+                &[],
+            );
+            ucm.add_style_sheet(&sheet);
+        }
+
+        if !state.cached_doc_start_js.is_empty() {
+            let script = UserScript::new(
+                &state.cached_doc_start_js,
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &web_only_allow,
+                &[],
+            );
+            ucm.add_script(&script);
+        }
+    }
+}
+
+pub fn sync_all_tabs_user_content(notebook: &Notebook, state: &BrowserState) {
+    let n = notebook.n_pages();
+    for i in 0..n {
+        if let Some(page_widget) = notebook.nth_page(Some(i)) {
+            if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                for child in page_box.children() {
+                    if let Ok(wv) = child.downcast::<WebView>() {
+                        sync_webview_user_content(&wv, state);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn generate_store_html(state: &BrowserState) -> String {
+    let installed_ids: Vec<String> = state
+        .installed_extensions
+        .iter()
+        .map(|e| format!("\"{}\"", html_escape(&e.id)))
+        .collect();
+    let installed_js_array = format!("[{}]", installed_ids.join(","));
+
+    let status_banner = if let Some(ref msg) = state.store_status_msg {
+        format!(
+            r##"<div style="background:#1e1e2e;border:2px solid #a6e3a1;color:#a6e3a1;padding:12px 18px;border-radius:10px;margin-bottom:20px;font-weight:bold;">{}</div>"##,
+            html_escape(msg)
+        )
+    } else {
+        String::new()
+    };
+
+    include_str!("ui/store.html")
+        .replace("{{COUNT}}", &state.installed_extensions.len().to_string())
+        .replace("{{STATUS_BANNER}}", &status_banner)
+        .replace("{{INSTALLED_JS}}", &installed_js_array)
+}
+
+pub fn generate_extensions_html(state: &BrowserState) -> String {
+    let custom_rows = if state.installed_extensions.is_empty() {
+        String::from(
+            r##"<p style="color:#a6adc8;">No custom Firefox extensions installed yet. Click <b>Open Archy Add-on Store</b> above to install extensions with one click.</p>"##,
+        )
+    } else {
+        let mut rows = String::new();
+        for ext in &state.installed_extensions {
+            let toggle_btn = badge_btn(
+                ext.enabled,
+                &format!("toggle_ext:{}", ext.id),
+                "Enabled [On]",
+                "Disabled",
+            );
+            let opt_btn = if ext.options_rel_path.is_some() {
+                format!(
+                    r##"<button class="secondary-btn" onclick="document.title='ARCHY_CMD:nav_ext_options:{}'">Options</button>"##,
+                    html_escape(&ext.id)
+                )
+            } else {
+                String::new()
+            };
+            rows.push_str(&format!(
+                r##"<div class="row">
+                    <div style="display:flex;align-items:center;gap:14px;">
+                        <img src="{icon}" style="width:36px;height:36px;border-radius:8px;object-fit:contain;">
+                        <div>
+                            <strong style="color:#cdd6f4;font-size:1.05rem;">{name} <span style="color:#6c7086;font-size:0.82rem;">v{ver}</span></strong>
+                            <div style="color:#a6adc8;font-size:0.85rem;">{desc}</div>
+                        </div>
+                    </div>
+                    <div class="btn-group">
+                        {opt_btn}
+                        {toggle}
+                        <button class="danger-btn" onclick="document.title='ARCHY_CMD:remove_ext:{id}'">Remove</button>
+                    </div>
+                </div>"##,
+                icon = ext.icon_data_uri,
+                name = html_escape(&ext.display_name),
+                ver = html_escape(&ext.version),
+                desc = html_escape(&ext.description),
+                id = html_escape(&ext.id),
+                opt_btn = opt_btn,
+                toggle = toggle_btn,
+            ));
+        }
+        rows
+    };
+
+    include_str!("ui/extensions.html")
+        .replace("{{EXT_AD}}", &badge_btn(state.ext_adblock, "toggle_adblock", "Enabled [On]", "Disabled"))
+        .replace("{{EXT_DARK}}", &badge_btn(state.ext_dark_mode, "toggle_dark", "Enabled [On]", "Disabled"))
+        .replace("{{EXT_PATH}}", &html_escape(&state.extensions_dir.display().to_string()))
+        .replace("{{CUSTOM_ROWS}}", &custom_rows)
+}
+
+pub fn generate_extensions_menu_popover_html(state: &BrowserState, active_url: &str) -> String {
+    let host = extract_domain(active_url);
+    let mut ext_cards = String::new();
+
+    if state.installed_extensions.is_empty() {
+        ext_cards.push_str(
+            r##"<div style="background:#181825;border:1px solid #313244;border-radius:10px;padding:14px;text-align:center;color:#a6adc8;font-size:0.86rem;">
+                No extensions installed yet.<br>Click <b>Open Add-on Store</b> below to install uBlock Origin or other Firefox extensions.
+            </div>"##,
+        );
+    } else {
+        for ext in &state.installed_extensions {
+            let site_paused = state.whitelisted_hosts.contains(&host);
+            let (status_text, status_color) = if !ext.enabled {
+                ("Disabled", "#6c7086")
+            } else if site_paused {
+                ("Paused on site", "#f9e2af")
+            } else {
+                ("Active", "#a6e3a1")
+            };
+
+            ext_cards.push_str(&format!(
+                r##"<div class="ext-row" onclick="document.title='ARCHY_POP:open_ext:{id}'">
+                    <img class="ext-logo" src="{icon}" alt="">
+                    <div class="ext-info">
+                        <div class="ext-name">{name}</div>
+                        <div class="ext-status" style="color:{color};">{status} &bull; Click logo to open</div>
+                    </div>
+                    <div class="ext-arrow">&rsaquo;</div>
+                </div>"##,
+                id = html_escape(&ext.id),
+                icon = ext.icon_data_uri,
+                name = html_escape(&ext.display_name),
+                color = status_color,
+                status = status_text
+            ));
+        }
+    }
+
+    include_str!("ui/ext_menu.html")
+        .replace("{{HOST}}", &html_escape(&host))
+        .replace("{{EXT_CARDS}}", &ext_cards)
+        .replace("{{AD_BG}}", if state.ext_adblock { "#a6e3a1" } else { "#313244" })
+        .replace("{{AD_FG}}", if state.ext_adblock { "#11111b" } else { "#cdd6f4" })
+        .replace("{{AD_TXT}}", if state.ext_adblock { "Active" } else { "Off" })
+        .replace("{{DK_BG}}", if state.ext_dark_mode { "#a6e3a1" } else { "#313244" })
+        .replace("{{DK_FG}}", if state.ext_dark_mode { "#11111b" } else { "#cdd6f4" })
+        .replace("{{DK_TXT}}", if state.ext_dark_mode { "Active" } else { "Off" })
+}
+
+pub fn generate_extension_detail_popover_html(
+    state: &BrowserState,
+    ext: &InstalledExtension,
+    active_url: &str,
+) -> String {
+    let host = extract_domain(active_url);
+    let lower_id = ext.id.to_ascii_lowercase();
+    let lower_name = ext.display_name.to_ascii_lowercase();
+    let is_adblocker = lower_id.contains("ublock")
+        || lower_id.contains("adblock")
+        || lower_id.contains("adguard")
+        || lower_name.contains("ublock")
+        || lower_name.contains("adblock");
+
+    if is_adblocker {
+        let site_paused = state.whitelisted_hosts.contains(&host);
+        let is_active = ext.enabled && !site_paused;
+        let page_blocked = if is_active { state.page_ads_blocked } else { 0 };
+        let total_blocked = state.total_ads_blocked;
+
+        let (s_bg, s_fg, s_txt) = if is_active {
+            ("#a6e3a1", "#11111b", "Protection Active")
+        } else if site_paused {
+            ("#f9e2af", "#11111b", "Paused on This Site")
+        } else {
+            ("#f38ba8", "#11111b", "Extension Disabled")
+        };
+
+        let (p_bg, p_fg, p_label) = if !ext.enabled {
+            ("#a6e3a1", "#11111b", "Enable Extension")
+        } else if site_paused {
+            ("#a6e3a1", "#11111b", "Resume Protection on This Site")
+        } else {
+            ("#313244", "#cdd6f4", "Pause on This Site")
+        };
+
+        let (cw_bg, cw_fg, cw_txt) = if state.block_cookie_walls {
+            ("#a6e3a1", "#11111b", "Active")
+        } else {
+            ("#313244", "#cdd6f4", "Off")
+        };
+
+        return include_str!("ui/ext_adblock_detail.html")
+            .replace("{{ICON}}", &ext.icon_data_uri)
+            .replace("{{NAME}}", &html_escape(&ext.display_name))
+            .replace("{{VER}}", &html_escape(&ext.version))
+            .replace("{{HOST}}", &html_escape(&host))
+            .replace("{{S_BG}}", s_bg)
+            .replace("{{S_FG}}", s_fg)
+            .replace("{{S_TXT}}", s_txt)
+            .replace("{{PAGE_CNT}}", &page_blocked.to_string())
+            .replace("{{TOTAL_CNT}}", &total_blocked.to_string())
+            .replace("{{CW_BG}}", cw_bg)
+            .replace("{{CW_FG}}", cw_fg)
+            .replace("{{CW_TXT}}", cw_txt)
+            .replace("{{ID}}", &html_escape(&ext.id))
+            .replace("{{P_BG}}", p_bg)
+            .replace("{{P_FG}}", p_fg)
+            .replace("{{P_LABEL}}", p_label);
+    }
+
+    if state.ext_server_port > 0 {
+        if let Some(ref popup_rel) = ext.popup_rel_path {
+            let popup_url = format!(
+                "http://127.0.0.1:{}/ext/{}/{}",
+                state.ext_server_port,
+                ext.id,
+                popup_rel.trim_start_matches('/')
+            );
+            let opt_btn = if ext.options_rel_path.is_some() {
+                format!(
+                    r##"<button class="icon-btn" title="Extension Options" onclick="document.title='ARCHY_POP:open_options:{id}'">&#9881;</button>"##,
+                    id = html_escape(&ext.id)
+                )
+            } else {
+                String::new()
+            };
+
+            return include_str!("ui/ext_popup_frame.html")
+                .replace("{{ICON}}", &ext.icon_data_uri)
+                .replace("{{NAME}}", &html_escape(&ext.display_name))
+                .replace("{{OPT_BTN}}", &opt_btn)
+                .replace("{{ID}}", &html_escape(&ext.id))
+                .replace("{{TOGGLE_ICON}}", if ext.enabled { "On" } else { "Off" })
+                .replace("{{POPUP_URL}}", &popup_url);
+        }
+    }
+
+    let (badge_bg, badge_fg, badge_txt) = if ext.enabled {
+        ("#a6e3a1", "#11111b", "Extension Active")
+    } else {
+        ("#f38ba8", "#11111b", "Extension Disabled")
+    };
+    let (toggle_bg, toggle_fg, toggle_lbl) = if ext.enabled {
+        ("#f38ba8", "#11111b", "Disable Extension")
+    } else {
+        ("#a6e3a1", "#11111b", "Enable Extension")
+    };
+    let options_btn = if ext.options_rel_path.is_some() {
+        format!(
+            r##"<button class="action-btn primary" onclick="document.title='ARCHY_POP:open_options:{id}'">Open Extension Options</button>"##,
+            id = html_escape(&ext.id)
+        )
+    } else {
+        String::new()
+    };
+
+    include_str!("ui/ext_generic_detail.html")
+        .replace("{{ICON}}", &ext.icon_data_uri)
+        .replace("{{NAME}}", &html_escape(&ext.display_name))
+        .replace("{{VER}}", &html_escape(&ext.version))
+        .replace("{{B_BG}}", badge_bg)
+        .replace("{{B_FG}}", badge_fg)
+        .replace("{{B_TXT}}", badge_txt)
+        .replace("{{DESC}}", &html_escape(&ext.description))
+        .replace("{{OPTIONS_BTN}}", &options_btn)
+        .replace("{{T_BG}}", toggle_bg)
+        .replace("{{T_FG}}", toggle_fg)
+        .replace("{{T_LBL}}", toggle_lbl)
+        .replace("{{ID}}", &html_escape(&ext.id))
+}
+
+pub fn save_webview_snapshot_png(
+    webview: &WebView,
+    state: &Rc<RefCell<BrowserState>>,
+    region: SnapshotRegion,
+    crop_rect: Option<(i32, i32, i32, i32)>,
+) {
+    let dl_dir = state.borrow().downloads_dir.clone();
+    let _ = fs::create_dir_all(&dl_dir);
+    let ts = crate::state::now_unix_ms();
+    let filename = format!("Archy-Screenshot-{}.png", ts);
+    let out_path = dl_dir.join(&filename);
+    let st_save = state.clone();
+
+    webview.snapshot(
+        region,
+        SnapshotOptions::NONE,
+        None::<&gtk::gio::Cancellable>,
+        move |res| {
+            if let Ok(surface) = res {
+                let mut saved_ok = false;
+                if let Some((x, y, w, h)) = crop_rect {
+                    if w > 4 && h > 4 {
+                        if let Some(pb) = gtk::gdk::pixbuf_get_from_surface(&surface, x, y, w, h) {
+                            saved_ok = pb.savev(&out_path, "png", &[]).is_ok();
+                        }
+                    }
+                } else if let Ok(img_surf) = gtk::cairo::ImageSurface::try_from(surface.clone()) {
+                    let w = img_surf.width();
+                    let h = img_surf.height();
+                    if w > 0 && h > 0 {
+                        if let Some(pb) = gtk::gdk::pixbuf_get_from_surface(&surface, 0, 0, w, h) {
+                            saved_ok = pb.savev(&out_path, "png", &[]).is_ok();
+                        }
+                    }
+                } else if let Some(pb) = gtk::gdk::pixbuf_get_from_surface(&surface, 0, 0, 1280, 720) {
+                    saved_ok = pb.savev(&out_path, "png", &[]).is_ok();
+                }
+
+                if saved_ok {
+                    let size_str = fs::metadata(&out_path)
+                        .map(|m| crate::downloads::format_bytes(m.len()))
+                        .unwrap_or_else(|_| "PNG".to_string());
+                    let mut st = st_save.borrow_mut();
+                    st.downloads_history.push(crate::state::DownloadRecord {
+                        filename,
+                        path: out_path.clone(),
+                        size_text: size_str,
+                        speed_text: "Screenshot".to_string(),
+                        status: "Complete".to_string(),
+                    });
+                    st.save_downloads_to_disk();
+                    crate::downloads::show_file_in_file_manager(&out_path);
+                }
+            }
+        },
+    );
+}
+
+pub fn open_extensions_puzzle_popover(
+    puzzle_btn: &Button,
+    active_webview: &WebView,
+    url_entry: &Entry,
+    tab_icon: &Image,
+    tab_label: &Label,
+    notebook: &Notebook,
+    context: &WebContext,
+    settings: &Settings,
+    state: Rc<RefCell<BrowserState>>,
+) {
+    let entry_url = url_entry.text().to_string();
+    let active_url = if !entry_url.trim().is_empty() && entry_url != "about:blank" {
+        entry_url
+    } else {
+        active_webview
+            .uri()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "archy://start".to_string())
+    };
+
+    let pop = Popover::new(Some(puzzle_btn));
+    pop.style_context().add_class("ext-popover");
+
+    let pop_wv = WebView::with_context(context);
+    pop_wv.set_settings(settings);
+    pop_wv.set_size_request(340, 420);
+
+    pop_wv.load_html(
+        &generate_extensions_menu_popover_html(&state.borrow(), &active_url),
+        None,
+    );
+
+    let state_cmd = state.clone();
+    let active_wv_cmd = active_webview.clone();
+    let url_cmd = url_entry.clone();
+    let icon_cmd = tab_icon.clone();
+    let lbl_cmd = tab_label.clone();
+    let nb_cmd = notebook.clone();
+    let pop_cmd = pop.clone();
+    let act_url_cmd = active_url.clone();
+    pop_wv.connect_title_notify(move |wv| {
+        if let Some(t) = wv.title() {
+            if let Some(cmd) = t.as_str().strip_prefix("ARCHY_POP:") {
+                if let Some(ext_id) = cmd.strip_prefix("open_ext:") {
+                    let id = ext_id.trim();
+                    let found = state_cmd
+                        .borrow()
+                        .installed_extensions
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned();
+                    if let Some(ext) = found {
+                        wv.load_html(
+                            &generate_extension_detail_popover_html(
+                                &state_cmd.borrow(),
+                                &ext,
+                                &act_url_cmd,
+                            ),
+                            None,
+                        );
+                    }
+                } else if cmd == "back_list" {
+                    wv.load_html(
+                        &generate_extensions_menu_popover_html(&state_cmd.borrow(), &act_url_cmd),
+                        None,
+                    );
+                } else if cmd == "toggle_adblock" {
+                    {
+                        let mut st = state_cmd.borrow_mut();
+                        st.ext_adblock = !st.ext_adblock;
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                    }
+                    sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                    wv.load_html(
+                        &generate_extensions_menu_popover_html(&state_cmd.borrow(), &act_url_cmd),
+                        None,
+                    );
+                    reload_tab_safely(&active_wv_cmd, &url_cmd, &icon_cmd, &lbl_cmd, &state_cmd);
+                } else if cmd == "toggle_dark" {
+                    {
+                        let mut st = state_cmd.borrow_mut();
+                        st.ext_dark_mode = !st.ext_dark_mode;
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                    }
+                    sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                    wv.load_html(
+                        &generate_extensions_menu_popover_html(&state_cmd.borrow(), &act_url_cmd),
+                        None,
+                    );
+                    reload_tab_safely(&active_wv_cmd, &url_cmd, &icon_cmd, &lbl_cmd, &state_cmd);
+                } else if let Some(ext_id) = cmd.strip_prefix("toggle_ext_enabled:") {
+                    let id = ext_id.trim().to_string();
+                    let updated_ext = {
+                        let mut st = state_cmd.borrow_mut();
+                        if st.disabled_extensions.contains(&id) {
+                            st.disabled_extensions.remove(&id);
+                        } else {
+                            st.disabled_extensions.insert(id.clone());
+                        }
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                        st.installed_extensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .cloned()
+                    };
+                    sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                    if let Some(ext) = updated_ext {
+                        wv.load_html(
+                            &generate_extension_detail_popover_html(
+                                &state_cmd.borrow(),
+                                &ext,
+                                &act_url_cmd,
+                            ),
+                            None,
+                        );
+                    }
+                    reload_tab_safely(&active_wv_cmd, &url_cmd, &icon_cmd, &lbl_cmd, &state_cmd);
+                } else if let Some(ext_id) = cmd.strip_prefix("open_options:") {
+                    let id = ext_id.trim();
+                    let opt_url = {
+                        let st = state_cmd.borrow();
+                        st.installed_extensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .and_then(|e| e.options_rel_path.as_ref())
+                            .map(|rel| {
+                                format!(
+                                    "http://127.0.0.1:{}/ext/{}/{}",
+                                    st.ext_server_port,
+                                    id,
+                                    rel.trim_start_matches('/')
+                                )
+                            })
+                    };
+                    if let Some(u) = opt_url {
+                        pop_cmd.popdown();
+                        load_archy_or_web_url(
+                            &active_wv_cmd,
+                            &url_cmd,
+                            &icon_cmd,
+                            &lbl_cmd,
+                            &state_cmd,
+                            &u,
+                        );
+                    }
+                } else if let Some(ext_id) = cmd.strip_prefix("toggle_site_pause:") {
+                    let id = ext_id.trim();
+                    let host = extract_domain(&act_url_cmd);
+                    let updated_ext = {
+                        let mut st = state_cmd.borrow_mut();
+                        if st.disabled_extensions.contains(id) {
+                            st.disabled_extensions.remove(id);
+                            st.whitelisted_hosts.remove(&host);
+                        } else if st.whitelisted_hosts.contains(&host) {
+                            st.whitelisted_hosts.remove(&host);
+                        } else {
+                            st.whitelisted_hosts.insert(host);
+                        }
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                        st.installed_extensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .cloned()
+                    };
+                    sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                    if let Some(ext) = updated_ext {
+                        wv.load_html(
+                            &generate_extension_detail_popover_html(
+                                &state_cmd.borrow(),
+                                &ext,
+                                &act_url_cmd,
+                            ),
+                            None,
+                        );
+                    }
+                    reload_tab_safely(&active_wv_cmd, &url_cmd, &icon_cmd, &lbl_cmd, &state_cmd);
+                } else if let Some(ext_id) = cmd.strip_prefix("toggle_cookie_walls:") {
+                    let id = ext_id.trim();
+                    let updated_ext = {
+                        let mut st = state_cmd.borrow_mut();
+                        st.block_cookie_walls = !st.block_cookie_walls;
+                        st.rebuild_extension_cache();
+                        st.save_config();
+                        st.installed_extensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .cloned()
+                    };
+                    sync_all_tabs_user_content(&nb_cmd, &state_cmd.borrow());
+                    if let Some(ext) = updated_ext {
+                        wv.load_html(
+                            &generate_extension_detail_popover_html(
+                                &state_cmd.borrow(),
+                                &ext,
+                                &act_url_cmd,
+                            ),
+                            None,
+                        );
+                    }
+                    reload_tab_safely(&active_wv_cmd, &url_cmd, &icon_cmd, &lbl_cmd, &state_cmd);
+                } else if cmd == "pick_element" {
+                    pop_cmd.popdown();
+                    let encoded = base64_encode(ELEMENT_PICKER_JS.as_bytes());
+                    let runner = format!(
+                        "javascript:(function(){{try{{eval(atob('{}'));}}catch(e){{}}}})();void(0);",
+                        encoded
+                    );
+                    active_wv_cmd.load_uri(&runner);
+                } else if let Some(h_str) = cmd.strip_prefix("resize:") {
+                    if let Ok(h) = h_str.trim().parse::<i32>() {
+                        wv.set_size_request(340, h.clamp(140, 520));
+                    }
+                } else if let Some(new_url) = cmd.strip_prefix("open_new_tab:") {
+                    pop_cmd.popdown();
+                    load_archy_or_web_url(
+                        &active_wv_cmd,
+                        &url_cmd,
+                        &icon_cmd,
+                        &lbl_cmd,
+                        &state_cmd,
+                        new_url.trim(),
+                    );
+                } else if let Some(mode) = cmd.strip_prefix("capture_screenshot:") {
+                    let mode_clean = mode.trim().to_string();
+                    pop_cmd.popdown();
+                    let wv_cap = active_wv_cmd.clone();
+                    let st_cap = state_cmd.clone();
+
+                    if mode_clean == "region" {
+                        let crop_js = r##"
+                        (function() {
+                            if (window.__archyCropActive) return;
+                            window.__archyCropActive = true;
+                            const overlay = document.createElement('div');
+                            overlay.style.cssText = 'position:fixed;inset:0;background:rgba(17,17,27,0.35);cursor:crosshair;z-index:2147483647;user-select:none;';
+                            const hint = document.createElement('div');
+                            hint.textContent = 'Drag to select screenshot region (Esc to cancel)';
+                            hint.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);background:#1e1e2e;color:#89b4fa;border:1px solid #89b4fa;padding:6px 14px;border-radius:8px;font-family:system-ui,sans-serif;font-size:13px;font-weight:bold;';
+                            const box = document.createElement('div');
+                            box.style.cssText = 'position:fixed;border:2px solid #a6e3a1;background:rgba(166,227,161,0.15);display:none;pointer-events:none;';
+                            overlay.appendChild(hint);
+                            overlay.appendChild(box);
+                            document.body.appendChild(overlay);
+
+                            let sx = 0, sy = 0, dragging = false;
+                            function cleanup() {
+                                window.__archyCropActive = false;
+                                overlay.remove();
+                                document.removeEventListener('keydown', onKey, true);
+                            }
+                            function onKey(e) { if (e.key === 'Escape') cleanup(); }
+                            document.addEventListener('keydown', onKey, true);
+
+                            overlay.addEventListener('mousedown', function(e) {
+                                dragging = true;
+                                sx = e.clientX;
+                                sy = e.clientY;
+                                box.style.left = sx + 'px';
+                                box.style.top = sy + 'px';
+                                box.style.width = '0px';
+                                box.style.height = '0px';
+                                box.style.display = 'block';
+                            });
+                            overlay.addEventListener('mousemove', function(e) {
+                                if (!dragging) return;
+                                const x = Math.min(sx, e.clientX);
+                                const y = Math.min(sy, e.clientY);
+                                const w = Math.abs(e.clientX - sx);
+                                const h = Math.abs(e.clientY - sy);
+                                box.style.left = x + 'px';
+                                box.style.top = y + 'px';
+                                box.style.width = w + 'px';
+                                box.style.height = h + 'px';
+                            });
+                            overlay.addEventListener('mouseup', function(e) {
+                                if (!dragging) return;
+                                dragging = false;
+                                const dpr = window.devicePixelRatio || 1;
+                                const x = Math.round(Math.min(sx, e.clientX) * dpr);
+                                const y = Math.round(Math.min(sy, e.clientY) * dpr);
+                                const w = Math.round(Math.abs(e.clientX - sx) * dpr);
+                                const h = Math.round(Math.abs(e.clientY - sy) * dpr);
+                                cleanup();
+                                if (w > 5 && h > 5) {
+                                    setTimeout(function() {
+                                        document.title = 'ARCHY_CMD:save_crop:' + x + ',' + y + ',' + w + ',' + h;
+                                    }, 40);
+                                }
+                            });
+                        })();
+                        "##;
+                        let encoded = base64_encode(crop_js.as_bytes());
+                        let runner = format!(
+                            "javascript:(function(){{try{{eval(atob('{}'));}}catch(e){{}}}})();void(0);",
+                            encoded
+                        );
+                        wv_cap.load_uri(&runner);
+                    } else {
+                        let region = if mode_clean == "full" {
+                            SnapshotRegion::FullDocument
+                        } else {
+                            SnapshotRegion::Visible
+                        };
+                        gtk::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(120),
+                            move || {
+                                save_webview_snapshot_png(&wv_cap, &st_cap, region, None);
+                            },
+                        );
+                    }
+                } else if cmd == "nav_store" {
+                    pop_cmd.popdown();
+                    load_archy_or_web_url(
+                        &active_wv_cmd,
+                        &url_cmd,
+                        &icon_cmd,
+                        &lbl_cmd,
+                        &state_cmd,
+                        "archy://store",
+                    );
+                } else if cmd == "nav_extensions" {
+                    pop_cmd.popdown();
+                    load_archy_or_web_url(
+                        &active_wv_cmd,
+                        &url_cmd,
+                        &icon_cmd,
+                        &lbl_cmd,
+                        &state_cmd,
+                        "archy://extensions",
+                    );
+                }
+            }
+        }
+    });
+
+    pop.add(&pop_wv);
+    pop.show_all();
+}

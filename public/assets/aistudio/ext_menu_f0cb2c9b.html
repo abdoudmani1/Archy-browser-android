@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+    * { box-sizing: border-box; user-select: none; }
+    body {
+        background: #1e1e2e;
+        color: #cdd6f4;
+        font-family: system-ui, -apple-system, sans-serif;
+        margin: 0;
+        padding: 14px;
+    }
+    .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding-bottom: 10px;
+        border-bottom: 1px solid #313244;
+        margin-bottom: 10px;
+    }
+    .header-title { font-weight: 700; font-size: 0.98rem; color: #cdd6f4; }
+    .header-sub { font-size: 0.76rem; color: #89b4fa; }
+    .section-lbl {
+        font-size: 0.74rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #a6adc8;
+        margin: 8px 0 6px 0;
+    }
+    .ext-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        background: #181825;
+        border: 1px solid #313244;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 8px;
+        cursor: pointer;
+        transition: 0.15s;
+    }
+    .ext-row:hover {
+        border-color: #89b4fa;
+        background: #232438;
+    }
+    .ext-logo {
+        width: 32px;
+        height: 32px;
+        border-radius: 7px;
+        object-fit: contain;
+        flex-shrink: 0;
+    }
+    .ext-info { flex: 1; min-width: 0; }
+    .ext-name {
+        font-weight: 700;
+        font-size: 0.93rem;
+        color: #cdd6f4;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ext-status { font-size: 0.76rem; margin-top: 2px; font-weight: 600; }
+    .ext-arrow { font-size: 1.3rem; color: #89b4fa; font-weight: bold; }
+    .builtin-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        background: #181825;
+        border: 1px solid #313244;
+        border-radius: 9px;
+        padding: 8px 12px;
+        margin-bottom: 6px;
+        font-size: 0.85rem;
+    }
+    .pill-btn {
+        border: none;
+        padding: 4px 11px;
+        border-radius: 6px;
+        font-weight: 700;
+        font-size: 0.78rem;
+        cursor: pointer;
+    }
+    .footer-btns {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid #313244;
+    }
+    .nav-btn {
+        width: 100%;
+        background: #313244;
+        color: #cdd6f4;
+        border: 1px solid #45475a;
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 0.84rem;
+        cursor: pointer;
+        text-align: center;
+    }
+    .nav-btn.primary {
+        background: #89b4fa;
+        color: #11111b;
+        border: none;
+    }
+    .nav-btn:hover { opacity: 0.92; }
+</style>
+</head>
+<body>
+    <div class="header">
+        <span class="header-title">Extensions</span>
+        <span class="header-sub">{{HOST}}</span>
+    </div>
+
+    <div class="section-lbl">Installed Extensions (Click Logo to Open)</div>
+    {{EXT_CARDS}}
+
+    <div class="section-lbl">Built-in Protections</div>
+    <div class="builtin-row">
+        <span>Archy Ad-Shield</span>
+        <button class="pill-btn" style="background:{{AD_BG}};color:{{AD_FG}};" onclick="document.title='ARCHY_POP:toggle_adblock'">{{AD_TXT}}</button>
+    </div>
+    <div class="builtin-row">
+        <span>Universal Dark Mode</span>
+        <button class="pill-btn" style="background:{{DK_BG}};color:{{DK_FG}};" onclick="document.title='ARCHY_POP:toggle_dark'">{{DK_TXT}}</button>
+    </div>
+
+    <div class="footer-btns">
+        <button class="nav-btn primary" onclick="document.title='ARCHY_POP:nav_store'">Open Archy Add-on Store</button>
+        <button class="nav-btn" onclick="document.title='ARCHY_POP:nav_extensions'">Manage All Extensions</button>
+    </div>
+</body>
+</html>

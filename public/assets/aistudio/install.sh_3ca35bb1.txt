@@ -1,0 +1,47 @@
+#!/bin/bash
+set -e
+
+echo "========================================"
+echo "  Archy Browser Installer (Arch Linux)  "
+echo "========================================"
+echo ""
+
+echo "[1/3] System Dependencies"
+read -p "Do you want to install the required Arch packages ? [y/N] " -n 1 -r
+echo ""
+
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    echo "Installing packages..."
+    sudo pacman -S --needed base-devel rust gtk3 webkit2gtk-4.1 gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+else
+    echo "Skipping package installation."
+fi
+
+echo ""
+echo "[2/3] Compiling Archy Browser from source (universal x86-64)..."
+export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2"
+export CFLAGS="-march=x86-64 -mtune=generic -mno-avx -mno-avx2"
+export CXXFLAGS="-march=x86-64 -mtune=generic -mno-avx -mno-avx2"
+cargo build --release
+
+echo "==> Installing binary..."
+sudo cp target/release/archy-browser /usr/local/bin/archy-browser
+sudo chmod 755 /usr/local/bin/archy-browser
+
+echo "==> Installing Wayland Desktop Integration..."
+mkdir -p ~/.local/share/applications
+cp com.system.archy.desktop ~/.local/share/applications/
+
+mkdir -p ~/.local/share/icons/hicolor/256x256/apps/
+cp archy-logo.png ~/.local/share/icons/hicolor/256x256/apps/archy-logo.png
+
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor/ || true
+update-desktop-database ~/.local/share/applications/ || true
+
+# Fix VSCodium stealing folder associations if Thunar is installed
+if command -v xdg-mime >/dev/null 2>&1 && [ -f /usr/share/applications/thunar.desktop ]; then
+    xdg-mime default thunar.desktop inode/directory || true
+fi
+
+echo ""
+echo "Compiled and Installed Archy Browser Successfully!"

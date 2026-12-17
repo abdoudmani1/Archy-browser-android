@@ -1,0 +1,61 @@
+#!/bin/bash
+set -e
+
+FILE="Archy-x86_64.AppImage"
+
+echo "==> Cleaning old build artifacts..."
+rm -f "$FILE"
+rm -rf AppDir
+
+echo "==> Compiling Archy Browser for universal x86_64 compatibility..."
+export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2"
+export CFLAGS="-march=x86-64 -mtune=generic -mno-avx -mno-avx2"
+export CXXFLAGS="-march=x86-64 -mtune=generic -mno-avx -mno-avx2"
+cargo build --release
+
+echo "==> Setting up AppDir structure..."
+mkdir -p AppDir/usr/bin
+mkdir -p AppDir/usr/lib/webkit2gtk-4.1
+mkdir -p AppDir/usr/share/applications
+mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
+
+cp target/release/archy-browser AppDir/usr/bin/
+cp com.system.archy.desktop AppDir/usr/share/applications/
+cp archy-logo.png AppDir/usr/share/icons/hicolor/256x256/apps/
+
+echo "==> Bundling WebKitGTK subprocesses & helpers..."
+WEBKIT_DIR=$(find /usr/lib /usr/libexec -type d -name "webkit2gtk-4.1" 2>/dev/null | head -n 1)
+
+if [ -n "$WEBKIT_DIR" ]; then
+    cp -r "$WEBKIT_DIR"/* AppDir/usr/lib/webkit2gtk-4.1/
+else
+    echo "WARNING: Could not find webkit2gtk-4.1 helper directory!"
+fi
+
+echo "==> Creating custom AppRun wrapper..."
+cat << 'EOF' > AppDir/AppRun
+#!/bin/bash
+HERE="$(dirname "$(readlink -f "${0}")")"
+export PATH="${HERE}/usr/bin:${PATH}"
+export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/lib/webkit2gtk-4.1:${LD_LIBRARY_PATH}"
+export WEBKIT_EXEC_PATH="${HERE}/usr/lib/webkit2gtk-4.1"
+exec "${HERE}/usr/bin/archy-browser" "$@"
+EOF
+chmod +x AppDir/AppRun
+
+echo "==> Packaging AppImage with linuxdeploy..."
+EXTRA_EXECS=""
+for bin in AppDir/usr/lib/webkit2gtk-4.1/WebKitWebProcess AppDir/usr/lib/webkit2gtk-4.1/WebKitNetworkProcess; do
+    if [ -f "$bin" ]; then
+        EXTRA_EXECS="$EXTRA_EXECS --executable=$bin"
+    fi
+done
+
+./linuxdeploy-x86_64.AppImage \
+    --appdir AppDir \
+    --desktop-file AppDir/usr/share/applications/com.system.archy.desktop \
+    --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/archy-logo.png \
+    $EXTRA_EXECS \
+    --output appimage
+
+echo "==> Done! Universal release built: $FILE"

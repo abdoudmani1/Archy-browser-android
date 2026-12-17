@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+    * { box-sizing: border-box; user-select: none; }
+    body { background: #1e1e2e; color: #cdd6f4; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 14px; }
+    .top-nav { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #313244; margin-bottom: 12px; gap: 8px; }
+    .back-btn { background: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 7px; padding: 5px 10px; font-weight: 700; font-size: 0.8rem; cursor: pointer; }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+    .brand img { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; }
+    .brand-name { font-weight: 800; font-size: 0.92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .version-pill { font-size: 0.72rem; color: #a6adc8; background: #181825; padding: 3px 7px; border-radius: 5px; border: 1px solid #313244; }
+    .info-card { background: #181825; border: 1px solid #313244; border-radius: 12px; padding: 14px; margin-bottom: 10px; }
+    .status-pill { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: 700; margin-bottom: 10px; }
+    .desc { font-size: 0.84rem; color: #bac2de; line-height: 1.45; }
+    .action-btn { width: 100%; border: 1px solid #45475a; padding: 10px; border-radius: 10px; font-weight: 800; font-size: 0.86rem; cursor: pointer; margin-bottom: 8px; }
+    .action-btn.primary { background: #89b4fa; color: #11111b; border: none; }
+</style>
+</head>
+<body>
+    <div class="top-nav">
+        <button class="back-btn" onclick="document.title='ARCHY_POP:back_list'">&larr; All</button>
+        <div class="brand">
+            <img src="{{ICON}}" alt="">
+            <span class="brand-name">{{NAME}}</span>
+        </div>
+        <span class="version-pill">v{{VER}}</span>
+    </div>
+    <div class="info-card">
+        <span class="status-pill" style="background:{{B_BG}};color:{{B_FG}};">{{B_TXT}}</span>
+        <div class="desc">{{DESC}}</div>
+    </div>
+    {{OPTIONS_BTN}}
+    <button class="action-btn" style="background:{{T_BG}};color:{{T_FG}};" onclick="document.title='ARCHY_POP:toggle_ext_enabled:{{ID}}'">
+        {{T_LBL}}
+    </button>
+</body>
+</html>

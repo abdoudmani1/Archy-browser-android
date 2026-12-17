@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Settings</title>
+    <style>
+        body { background-color: #11111b; color: #cdd6f4; font-family: system-ui, sans-serif; padding: 30px 40px; margin: 0; max-width: 980px; margin-left: auto; margin-right: auto; }
+        h1 { color: #89b4fa; border-bottom: 1px solid #313244; padding-bottom: 12px; }
+        h2 { color: #f9e2af; margin-top: 0; font-size: 1.2rem; }
+        .card { background: #1e1e2e; padding: 20px 24px; border-radius: 14px; margin-bottom: 20px; border: 1px solid #313244; }
+        .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #313244; gap: 12px; flex-wrap: wrap; }
+        .row:last-child { border-bottom: none; }
+        .highlight { color: #a6e3a1; font-weight: bold; }
+        .btn-group button { margin-left: 6px; margin-top: 4px; }
+        .action-btn { -webkit-appearance: none; appearance: none; background: #89b4fa; color: #11111b !important; border: none; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; text-decoration: none; display: inline-block; font-size: 0.9rem; }
+        .secondary-btn { -webkit-appearance: none; appearance: none; background: #313244; color: #cdd6f4 !important; border: 1px solid #45475a; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 0.9rem; }
+        .secondary-btn:hover { background: #45475a; }
+        .danger-btn { -webkit-appearance: none; appearance: none; background: #f38ba8; color: #11111b !important; border: none; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; }
+        .text-input { background: #11111b; color: #cdd6f4; border: 1px solid #45475a; padding: 7px 12px; border-radius: 8px; font-size: 0.9rem; }
+        code { background: #11111b; padding: 3px 8px; border-radius: 6px; color: #89dceb; }
+        .ram-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
+        .ram-box { background: #181825; border: 1px solid #313244; border-radius: 10px; padding: 12px 14px; }
+        .ram-box-label { color: #a6adc8; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700; }
+        .ram-box-val { color: #a6e3a1; font-size: 1.25rem; font-weight: 800; margin-top: 4px; }
+        .ram-box-sub { color: #6c7086; font-size: 0.78rem; margin-top: 3px; }
+        .ram-meter-bg { width: 100%; height: 10px; background: #11111b; border-radius: 6px; overflow: hidden; border: 1px solid #313244; margin-bottom: 14px; }
+        .ram-meter-fill { height: 100%; background: linear-gradient(90deg, #89b4fa, #a6e3a1); transition: width 0.35s ease; }
+        {{HISTORY_CSS}}
+    </style>
+    <script>
+        window.__archyUpdateRamTelemetry = function(browserMb, uiMb, engineMb, procCount, sysUsedMb, sysTotalMb, openTabs, is4gb, capMb, bareMinMb) {
+            const bEl = document.getElementById('live-browser-ram');
+            if (bEl) {
+                bEl.textContent = is4gb
+                    ? (browserMb + ' MB / ' + capMb + ' MB Cap')
+                    : (browserMb + ' MB (Uncapped)');
+            }
+            const bSub = document.getElementById('live-browser-sub');
+            if (bSub) {
+                bSub.textContent = 'UI: ' + uiMb + ' MB + WebKit: ' + engineMb + ' MB (' + procCount + ' procs)';
+            }
+            const sEl = document.getElementById('live-sys-ram');
+            if (sEl) {
+                const pct = Math.round((sysUsedMb / Math.max(sysTotalMb, 1)) * 100);
+                sEl.textContent = (sysUsedMb / 1024).toFixed(2) + ' GB / ' + (sysTotalMb / 1024).toFixed(1) + ' GB (' + pct + '%)';
+            }
+            const tEl = document.getElementById('live-tab-ram');
+            if (tEl) {
+                const avg = Math.round(browserMb / Math.max(openTabs, 1));
+                tEl.textContent = avg + ' MB / tab (' + openTabs + ' open)';
+            }
+            const tSub = document.getElementById('live-tab-sub');
+            if (tSub) {
+                if (is4gb) {
+                    const budget = Math.floor(capMb / Math.max(openTabs, 1));
+                    tSub.textContent = '4GB Mode Budget: ' + budget + ' MB/tab (Min: ' + bareMinMb + ' MB)';
+                } else {
+                    tSub.textContent = 'Dynamic allocation across ' + openTabs + ' active tab(s)';
+                }
+            }
+            const bar = document.getElementById('live-ram-bar');
+            if (bar) {
+                const denom = is4gb ? Math.max(capMb, 1) : Math.max(sysTotalMb, 1);
+                const w = Math.min(100, Math.max(2, Math.round((browserMb / denom) * 100)));
+                bar.style.width = w + '%';
+                bar.style.background = (is4gb && browserMb >= capMb * 0.9)
+                    ? '#f38ba8'
+                    : 'linear-gradient(90deg, #89b4fa, #a6e3a1)';
+            }
+        };
+    </script>
+</head>
+<body>
+    <h1>Archy Browser Settings</h1>
+
+    <div class="card">
+        <h2>Archy Version &amp; Update Check-In</h2>
+        <div class="row">
+            <div>
+                <strong>Installed Version: <span class="highlight">v{{APP_VERSION}}</span></strong>
+                <div style="color:#a6adc8;font-size:0.85rem;margin-top:3px;">{{UPDATE_STATUS}}</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="action-btn" onclick="document.title='ARCHY_CMD:check_update'">Check for Updates Now</button>
+                {{INSTALL_UPDATE_BTN}}
+                {{RESTART_APP_BTN}}
+            </div>
+        </div>
+        <div class="row">
+            <span>Automatic Startup Version Check-In (Every 6 Hours):</span>
+            {{AUTO_CHECK_BTN}}
+        </div>
+        <div class="row">
+            <span>Update Manifest URL (GitHub Releases API or custom <code>version.json</code>):</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <input id="update_url_input" class="text-input" type="text" value="{{UPDATE_MANIFEST_URL}}" style="width:320px;">
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:set_update_url:'+document.getElementById('update_url_input').value">Save URL</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Hardware &amp; Live Memory Telemetry (Auto-Refreshes Every 2s)</h2>
+        <div class="ram-grid">
+            <div class="ram-box">
+                <div class="ram-box-label">Live Archy Browser RAM</div>
+                <div id="live-browser-ram" class="ram-box-val">{{CAP_LABEL_TEXT}}</div>
+                <div id="live-browser-sub" class="ram-box-sub">UI: {{UI_MB}} MB + WebKit: {{ENG_MB}} MB ({{PROCS}} procs)</div>
+            </div>
+            <div class="ram-box">
+                <div class="ram-box-label">Live Per-Tab Usage</div>
+                <div id="live-tab-ram" class="ram-box-val">{{AVG_TAB_MB}} MB / tab ({{TABS}} open)</div>
+                <div id="live-tab-sub" class="ram-box-sub">Real-time average across open tabs</div>
+            </div>
+            <div class="ram-box">
+                <div class="ram-box-label">System Memory Used</div>
+                <div id="live-sys-ram" class="ram-box-val">{{SYS_USED_GB}} GB / {{SYS_TOTAL_GB}} GB ({{SYS_PCT}}%)</div>
+                <div class="ram-box-sub">Detected Hardware Profile: {{DETECTED}} GB</div>
+            </div>
+        </div>
+        <div class="ram-meter-bg">
+            <div id="live-ram-bar" class="ram-meter-fill" style="width:{{BAR_PCT}}%;"></div>
+        </div>
+        <p>Active Memory Profile: <span class="highlight">{{DESC}}</span></p>
+        <div class="row">
+            <span>Select Memory Profile:</span>
+            <div class="btn-group">{{P4}} {{P8}} {{P16}}</div>
+        </div>
+        {{CAP_CONTROLS}}
+        <div class="row">
+            <span>Manual Memory Purge:</span>
+            <button class="action-btn" onclick="document.title='ARCHY_CMD:clear_cache'">Flush RAM Cache Now</button>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Extensions &amp; Archy Add-on Store</h2>
+        <div class="row">
+            <span>Browse &amp; Manage Extensions ({{EXT_COUNT}} installed):</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="action-btn" onclick="document.title='ARCHY_CMD:nav_store'">Open Archy Add-on Store (archy://store)</button>
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:nav_extensions'">Manage Extensions (archy://extensions)</button>
+            </div>
+        </div>
+        <div class="row">
+            <span>Built-in Ad-Shield (DocumentStart Network &amp; Cosmetic Firewall):</span>
+            {{EXT_AD}}
+        </div>
+        <div class="row">
+            <span>Universal Dark Mode:</span>
+            {{EXT_DARK}}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Install &amp; Download Locations</h2>
+        <div class="row">
+            <span>Downloads &amp; File Install Location:</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <input id="dl_dir_input" class="text-input" type="text" value="{{DOWNLOADS_PATH}}" style="width:280px;">
+                <button class="action-btn" onclick="document.title='ARCHY_CMD:set_dl_dir:'+document.getElementById('dl_dir_input').value">Save Path</button>
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:browse_dl_dir'">Browse Folder</button>
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:open_dl_dir';setTimeout(function(){document.title='Settings';},50);">Open Folder</button>
+            </div>
+        </div>
+        <div class="row">
+            <span>Extensions (.xpi / .js / .css) Install Location:</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <input id="ext_dir_input" class="text-input" type="text" value="{{EXT_PATH}}" style="width:280px;">
+                <button class="action-btn" onclick="document.title='ARCHY_CMD:set_ext_dir:'+document.getElementById('ext_dir_input').value">Save Path</button>
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:browse_ext_dir'">Browse Folder</button>
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:open_ext_dir';setTimeout(function(){document.title='Settings';},50);">Open Folder</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Search &amp; Appearance</h2>
+        <div class="row">
+            <span>Default Search Engine:</span>
+            <div class="btn-group">{{SE_GOOGLE}} {{SE_DDG}} {{SE_BRAVE}}</div>
+        </div>
+        <div class="row">
+            <span>Default Page Zoom:</span>
+            <div class="btn-group">{{Z90}} {{Z100}} {{Z110}} {{Z125}} {{Z150}}</div>
+        </div>
+        <div class="row">
+            <span>Zoom Text Only:</span>
+            {{ZTEXT}}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Privacy &amp; Cookies</h2>
+        <p style="color:#a6adc8;font-size:0.9rem;margin-top:0;">Cookie Database: <code>{{COOKIE_PATH}}</code></p>
+        <div class="row">
+            <span>Browser User-Agent:</span>
+            <div class="btn-group">{{UA_DEF}} {{UA_CH}} {{UA_FF}}</div>
+        </div>
+        <div class="row">
+            <span>Block Third-Party Cookies:</span>
+            {{COOKIE_POLICY}}
+        </div>
+        <div class="row">
+            <span>Block Media Autoplay:</span>
+            {{AUTOPLAY_BTN}}
+        </div>
+        <div class="row">
+            <span>Clear All Saved Cookies &amp; Site Data:</span>
+            <button class="danger-btn" onclick="document.title='ARCHY_CMD:clear_cookies'">Wipe Cookies</button>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Engine Settings</h2>
+        <div class="row"><span>JavaScript:</span>{{JS_BTN}}</div>
+        <div class="row"><span>Hardware Acceleration &amp; WebGL:</span>{{WEBGL_BTN}}</div>
+        <div class="row"><span>Smooth Scrolling:</span>{{SCROLL_BTN}}</div>
+        <div class="row"><span>WebAudio Engine:</span>{{AUDIO_BTN}}</div>
+        <div class="row"><span>Developer Tools (F12 / Inspect):</span>{{DEV_BTN}}</div>
+    </div>
+
+    <div class="card">
+        <h2>Bookmarks &amp; Recent History</h2>
+        <div class="row">
+            <strong>Saved Bookmarks:</strong>
+            <button class="danger-btn" onclick="document.title='ARCHY_CMD:clear_bookmarks'">Clear Bookmarks</button>
+        </div>
+        {{BOOKMARKS}}
+        <div class="row" style="margin-top:18px;">
+            <strong>Recent History:</strong>
+            <div style="display:flex;gap:8px;">
+                <button class="secondary-btn" onclick="document.title='ARCHY_CMD:nav_history'">View Full History (archy://history)</button>
+                <button class="danger-btn" onclick="document.title='ARCHY_CMD:clear_history'">Clear History</button>
+            </div>
+        </div>
+        {{HISTORY}}
+    </div>
+</body>
+</html>

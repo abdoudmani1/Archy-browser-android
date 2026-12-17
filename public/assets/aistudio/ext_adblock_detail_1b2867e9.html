@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+    * { box-sizing: border-box; user-select: none; }
+    body { background: #1e1e2e; color: #cdd6f4; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 14px; }
+    .top-nav { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #313244; margin-bottom: 12px; }
+    .back-btn { background: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 7px; padding: 5px 10px; font-weight: 700; font-size: 0.8rem; cursor: pointer; }
+    .back-btn:hover { background: #45475a; }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand img { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; }
+    .brand-name { font-weight: 800; font-size: 0.95rem; color: #cdd6f4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .version-pill { font-size: 0.72rem; color: #a6adc8; background: #181825; padding: 3px 7px; border-radius: 5px; border: 1px solid #313244; }
+    .domain-card { background: #181825; border: 1px solid #313244; border-radius: 12px; padding: 12px; text-align: center; margin-bottom: 10px; }
+    .domain-name { font-size: 1.05rem; font-weight: 800; color: #cdd6f4; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status-pill { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: 700; }
+    .stats-card { background: #181825; border: 1px solid #313244; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+    .stats-header { font-size: 0.82rem; font-weight: 700; color: #a6adc8; margin-bottom: 10px; border-bottom: 1px solid #313244; padding-bottom: 6px; }
+    .stats-grid { display: flex; justify-content: space-between; align-items: center; }
+    .stat-box { text-align: center; flex: 1; }
+    .stat-num { font-size: 1.35rem; font-weight: 800; color: #f38ba8; }
+    .stat-label { font-size: 0.76rem; color: #a6adc8; margin-top: 2px; }
+    .tool-card { display: flex; justify-content: space-between; align-items: center; background: #181825; border: 1px solid #313244; border-radius: 10px; padding: 9px 12px; margin-bottom: 8px; font-size: 0.84rem; font-weight: 600; }
+    .tool-btn { border: none; padding: 5px 11px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; cursor: pointer; }
+    .pause-btn { width: 100%; border: 1px solid #45475a; padding: 10px; border-radius: 10px; font-weight: 800; font-size: 0.88rem; cursor: pointer; margin-top: 4px; }
+</style>
+</head>
+<body>
+    <div class="top-nav">
+        <button class="back-btn" onclick="document.title='ARCHY_POP:back_list'">&larr; All</button>
+        <div class="brand">
+            <img src="{{ICON}}" alt="">
+            <span class="brand-name">{{NAME}}</span>
+        </div>
+        <span class="version-pill">v{{VER}}</span>
+    </div>
+    <div class="domain-card">
+        <div class="domain-name">{{HOST}}</div>
+        <span class="status-pill" style="background:{{S_BG}};color:{{S_FG}};">{{S_TXT}}</span>
+    </div>
+    <div class="stats-card">
+        <div class="stats-header">Block Ads &amp; Trackers</div>
+        <div class="stats-grid">
+            <div class="stat-box" style="border-right:1px solid #313244;">
+                <div class="stat-num">{{PAGE_CNT}}</div>
+                <div class="stat-label">on this page</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-num">{{TOTAL_CNT}}</div>
+                <div class="stat-label">in total</div>
+            </div>
+        </div>
+    </div>
+    <div class="tool-card">
+        <span>Skip Cookie Walls &amp; Popups</span>
+        <button class="tool-btn" style="background:{{CW_BG}};color:{{CW_FG}};" onclick="document.title='ARCHY_POP:toggle_cookie_walls:{{ID}}'">{{CW_TXT}}</button>
+    </div>
+    <div class="tool-card">
+        <span>Block Distraction / Element</span>
+        <button class="tool-btn" style="background:#89b4fa;color:#11111b;" onclick="document.title='ARCHY_POP:pick_element'">Pick on Page</button>
+    </div>
+    <button class="pause-btn" style="background:{{P_BG}};color:{{P_FG}};" onclick="document.title='ARCHY_POP:toggle_site_pause:{{ID}}'">
+        {{P_LABEL}}
+    </button>
+</body>
+</html>

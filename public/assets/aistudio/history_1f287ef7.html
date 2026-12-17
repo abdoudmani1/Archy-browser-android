@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>History</title>
+    <style>
+        body { background-color: #11111b; color: #cdd6f4; font-family: system-ui, sans-serif; padding: 30px 40px; margin: 0; max-width: 960px; margin-left: auto; margin-right: auto; }
+        .top-bar { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #313244; padding-bottom: 16px; margin-bottom: 22px; }
+        h1 { color: #89b4fa; margin: 0; font-size: 1.8rem; }
+        .card { background: #1e1e2e; padding: 20px 24px; border-radius: 14px; border: 1px solid #313244; }
+        .secondary-btn { -webkit-appearance: none; appearance: none; background: #313244; color: #cdd6f4 !important; border: 1px solid #45475a; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; }
+        .danger-btn { -webkit-appearance: none; appearance: none; background: #f38ba8; color: #11111b !important; border: none; padding: 8px 14px; border-radius: 8px; font-weight: bold; cursor: pointer; }
+        {{HISTORY_CSS}}
+    </style>
+</head>
+<body>
+    <div class="top-bar">
+        <h1>Browsing History</h1>
+        <div style="display:flex;gap:8px;">
+            <button class="danger-btn" onclick="document.title='ARCHY_CMD:clear_history'">Clear All History</button>
+            <button class="secondary-btn" onclick="document.title='ARCHY_CMD:nav_settings'">Back to Settings</button>
+        </div>
+    </div>
+    <div class="card">
+        {{CARDS}}
+    </div>
+</body>
+</html>

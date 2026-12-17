@@ -1,0 +1,59 @@
+.chrome-dl-shelf {
+    background-color: #181825;
+    border-top: 1px solid #313244;
+    padding: 8px 14px;
+}
+.chrome-dl-card {
+    background-color: #1e1e2e;
+    border: 1px solid #45475a;
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+.chrome-dl-title {
+    color: #cdd6f4;
+    font-weight: bold;
+    font-size: 13px;
+}
+.chrome-dl-speed {
+    color: #a6e3a1;
+    font-size: 11px;
+}
+.chrome-dl-btn {
+    background-image: none;
+    background-color: #313244;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 12px;
+}
+.chrome-dl-btn:hover {
+    background-color: #45475a;
+}
+.chrome-dl-primary {
+    background-image: none;
+    background-color: #89b4fa;
+    color: #11111b;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 12px;
+    font-weight: bold;
+    font-size: 12px;
+}
+.ext-popover {
+    background-color: #1e1e2e;
+    border: 1px solid #45475a;
+    border-radius: 14px;
+    padding: 2px;
+}
+progressbar trough {
+    background-color: #313244;
+    border-radius: 4px;
+    min-height: 6px;
+}
+progressbar progress {
+    background-color: #89b4fa;
+    border-radius: 4px;
+    min-height: 6px;
+}

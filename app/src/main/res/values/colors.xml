@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="catppuccin_crust">#FF11111B</color>
+    <color name="catppuccin_base">#FF1E1E2E</color>
+    <color name="catppuccin_surface0">#FF313244</color>
+    <color name="catppuccin_blue">#FF89B4FA</color>
+</resources>

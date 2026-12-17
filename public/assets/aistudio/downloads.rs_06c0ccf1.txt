@@ -1,0 +1,477 @@
+use gtk::glib::filename_to_uri;
+use gtk::pango::EllipsizeMode;
+use gtk::prelude::*;
+use gtk::{
+    Box as GtkBox, Button, Image, Label, Notebook, Orientation, ProgressBar,
+};
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Instant;
+use webkit2gtk::{DownloadExt, WebContextExt, WebView, WebViewExt};
+
+use crate::state::{
+    base64_encode, expand_tilde_path, html_escape, BrowserState, DownloadRecord,
+};
+
+pub const GTK_CHROME_DOWNLOAD_CSS: &str = include_str!("ui/gtk_theme.css");
+pub const HISTORY_CARD_CSS: &str = include_str!("ui/history_cards.css");
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1024.0 * 1024.0 {
+        format!("{:.2} MB/s", bytes_per_sec / (1024.0 * 1024.0))
+    } else if bytes_per_sec >= 1024.0 {
+        format!("{:.0} KB/s", bytes_per_sec / 1024.0)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+pub fn open_folder_in_file_manager(path: &PathBuf) {
+    let resolved = expand_tilde_path(path);
+    let _ = fs::create_dir_all(&resolved);
+    let target = fs::canonicalize(&resolved).unwrap_or(resolved);
+
+    for fm in ["thunar", "dolphin", "nautilus", "nemo", "pcmanfm", "pcmanfm-qt", "caja"] {
+        if Command::new(fm)
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+
+    let uri = format!("file://{}", target.display());
+    let dbus_ok = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowFolders",
+            &format!("array:string:{}", uri),
+            "string:",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if dbus_ok {
+        return;
+    }
+
+    let _ = Command::new("xdg-open").arg(&target).spawn();
+}
+
+pub fn show_file_in_file_manager(file_path: &PathBuf) {
+    if !file_path.exists() {
+        if let Some(parent) = file_path.parent() {
+            open_folder_in_file_manager(&parent.to_path_buf());
+        }
+        return;
+    }
+
+    for fm in ["thunar", "dolphin", "nemo", "nautilus", "pcmanfm", "pcmanfm-qt", "caja"] {
+        if Command::new(fm).arg(file_path).spawn().is_ok() {
+            return;
+        }
+    }
+
+    if let Some(parent) = file_path.parent() {
+        open_folder_in_file_manager(&parent.to_path_buf());
+    }
+}
+
+pub fn open_file_directly(path: &PathBuf) {
+    let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
+pub fn render_downloads_rows_html(records: &[DownloadRecord]) -> String {
+    if records.is_empty() {
+        String::from(
+            r##"<p style="color:#a6adc8;">No downloads recorded yet. Files downloaded from websites appear here and in the Chrome-style bottom download bar.</p>"##,
+        )
+    } else {
+        let mut out = String::from(r##"<div class="history-list">"##);
+        for (idx, item) in records.iter().enumerate().rev() {
+            let status_color = if item.status == "Complete" {
+                "#a6e3a1"
+            } else if item.status.contains("Failed") {
+                "#f38ba8"
+            } else {
+                "#f9e2af"
+            };
+            out.push_str(&format!(
+                r##"<div class="history-item">
+                    <div class="history-main">
+                        <div class="history-avatar">DL</div>
+                        <div class="history-meta">
+                            <div class="history-title">{fname}</div>
+                            <div class="history-sub">
+                                <span class="history-domain">{size} &bull; {speed}</span>
+                                <span class="history-url">{path}</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="history-actions">
+                        <span class="history-time" style="color:{color};font-weight:bold;">{status}</span>
+                        <button class="secondary-btn" onclick="document.title='ARCHY_CMD:open_dl_file:{idx}'">Open File</button>
+                        <button class="secondary-btn" onclick="document.title='ARCHY_CMD:show_dl_file:{idx}'">Show in Folder</button>
+                    </div>
+                </div>"##,
+                fname = html_escape(&item.filename),
+                size = html_escape(&item.size_text),
+                speed = html_escape(&item.speed_text),
+                path = html_escape(&item.path.display().to_string()),
+                color = status_color,
+                status = html_escape(&item.status),
+                idx = idx
+            ));
+        }
+        out.push_str("</div>");
+        out
+    }
+}
+
+pub fn generate_downloads_page_html(state: &BrowserState) -> String {
+    let rows = render_downloads_rows_html(&state.downloads_history);
+    include_str!("ui/downloads.html")
+        .replace("{{HISTORY_CSS}}", HISTORY_CARD_CSS)
+        .replace("{{ROWS}}", &rows)
+}
+
+pub fn refresh_open_downloads_tabs(notebook: &Notebook, state: &Rc<RefCell<BrowserState>>) {
+    let rows_html = render_downloads_rows_html(&state.borrow().downloads_history);
+    let b64 = base64_encode(rows_html.as_bytes());
+    let js = format!(
+        "javascript:(function(){{if(window.__archyUpdateDownloadsHtml)window.__archyUpdateDownloadsHtml('{}');}})();void(0);",
+        b64
+    );
+
+    let n = notebook.n_pages();
+    for i in 0..n {
+        if let Some(page_widget) = notebook.nth_page(Some(i)) {
+            if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                for child in page_box.children() {
+                    if let Ok(wv) = child.downcast::<WebView>() {
+                        if wv.title().map(|t| t.as_str() == "Downloads").unwrap_or(false) {
+                            wv.load_uri(&js);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn attach_download_manager(
+    context: &webkit2gtk::WebContext,
+    notebook: &Notebook,
+    state: &Rc<RefCell<BrowserState>>,
+) -> GtkBox {
+    let download_shelf = GtkBox::new(Orientation::Horizontal, 12);
+    download_shelf.style_context().add_class("chrome-dl-shelf");
+    download_shelf.set_no_show_all(true);
+    download_shelf.set_visible(false);
+
+    let dl_card = GtkBox::new(Orientation::Horizontal, 12);
+    dl_card.style_context().add_class("chrome-dl-card");
+
+    let dl_icon =
+        Image::from_icon_name(Some("folder-download-symbolic"), gtk::IconSize::LargeToolbar);
+
+    let dl_meta_box = GtkBox::new(Orientation::Vertical, 3);
+    let dl_title_lbl = Label::new(Some("Preparing download..."));
+    dl_title_lbl.style_context().add_class("chrome-dl-title");
+    dl_title_lbl.set_halign(gtk::Align::Start);
+    dl_title_lbl.set_ellipsize(EllipsizeMode::End);
+    dl_title_lbl.set_max_width_chars(36);
+
+    let dl_speed_lbl = Label::new(Some("0 KB/s — Starting..."));
+    dl_speed_lbl.style_context().add_class("chrome-dl-speed");
+    dl_speed_lbl.set_halign(gtk::Align::Start);
+
+    let dl_progress = ProgressBar::new();
+    dl_progress.set_size_request(240, 6);
+
+    dl_meta_box.pack_start(&dl_title_lbl, false, false, 0);
+    dl_meta_box.pack_start(&dl_speed_lbl, false, false, 0);
+    dl_meta_box.pack_start(&dl_progress, false, false, 2);
+
+    let dl_open_file_btn = Button::with_label("Open");
+    dl_open_file_btn.style_context().add_class("chrome-dl-primary");
+    let dl_open_folder_btn = Button::with_label("Show in Folder");
+    dl_open_folder_btn.style_context().add_class("chrome-dl-btn");
+
+    dl_card.pack_start(&dl_icon, false, false, 0);
+    dl_card.pack_start(&dl_meta_box, false, false, 0);
+    dl_card.pack_start(&dl_open_file_btn, false, false, 0);
+    dl_card.pack_start(&dl_open_folder_btn, false, false, 0);
+
+    let dl_spacer = GtkBox::new(Orientation::Horizontal, 0);
+    dl_spacer.set_hexpand(true);
+
+    let dl_close_btn = Button::with_label("Close");
+    dl_close_btn.style_context().add_class("chrome-dl-btn");
+
+    dl_icon.show();
+    dl_title_lbl.show();
+    dl_speed_lbl.show();
+    dl_progress.show();
+    dl_meta_box.show();
+    dl_open_file_btn.show();
+    dl_open_folder_btn.show();
+    dl_card.show();
+    dl_spacer.show();
+    dl_close_btn.show();
+
+    download_shelf.pack_start(&dl_card, false, false, 0);
+    download_shelf.pack_start(&dl_spacer, true, true, 0);
+    download_shelf.pack_start(&dl_close_btn, false, false, 0);
+
+    let last_downloaded_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+
+    let last_file_open = last_downloaded_file.clone();
+    dl_open_file_btn.connect_clicked(move |_| {
+        if let Some(ref p) = *last_file_open.borrow() {
+            open_file_directly(p);
+        }
+    });
+
+    let last_file_folder = last_downloaded_file.clone();
+    let state_open_folder = state.clone();
+    dl_open_folder_btn.connect_clicked(move |_| {
+        if let Some(ref file_path) = *last_file_folder.borrow() {
+            show_file_in_file_manager(file_path);
+        } else {
+            let folder = state_open_folder.borrow().last_installed_dir.clone();
+            open_folder_in_file_manager(&folder);
+        }
+    });
+
+    let dl_shelf_close = download_shelf.clone();
+    dl_close_btn.connect_clicked(move |_| {
+        dl_shelf_close.set_visible(false);
+    });
+
+    let state_dl = state.clone();
+    let nb_dl = notebook.clone();
+    let dl_shelf_ref = download_shelf.clone();
+    let dl_title_ref = dl_title_lbl.clone();
+    let dl_speed_ref = dl_speed_lbl.clone();
+    let dl_prog_ref = dl_progress.clone();
+    let last_file_ref = last_downloaded_file.clone();
+    context.connect_download_started(move |_, download| {
+        let st_dest = state_dl.clone();
+        let nb_dest = nb_dl.clone();
+        let title_dest = dl_title_ref.clone();
+        let speed_dest = dl_speed_ref.clone();
+        let shelf_dest = dl_shelf_ref.clone();
+        let prog_dest = dl_prog_ref.clone();
+        let file_slot_dest = last_file_ref.clone();
+
+        let record_index: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let start_time = Rc::new(Cell::new(Instant::now()));
+        let last_tick_time = Rc::new(Cell::new(Instant::now()));
+        let last_tick_bytes = Rc::new(Cell::new(0u64));
+        let last_speed_bps = Rc::new(Cell::new(0.0f64));
+
+        let idx_decide = record_index.clone();
+        let start_decide = start_time.clone();
+        let tick_time_decide = last_tick_time.clone();
+        let tick_bytes_decide = last_tick_bytes.clone();
+        download.connect_decide_destination(move |dl, suggested_filename| {
+            let clean_name = PathBuf::from(suggested_filename)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin")
+                .to_string();
+
+            let is_xpi = clean_name.ends_with(".xpi");
+            let target_dir = if is_xpi {
+                st_dest.borrow().extensions_dir.clone()
+            } else {
+                st_dest.borrow().downloads_dir.clone()
+            };
+
+            let _ = fs::create_dir_all(&target_dir);
+            st_dest.borrow_mut().last_installed_dir = target_dir.clone();
+
+            let mut dest_path = target_dir.join(&clean_name);
+            let mut counter = 1;
+            while dest_path.exists() && !is_xpi {
+                dest_path = target_dir.join(format!("({}) {}", counter, clean_name));
+                counter += 1;
+            }
+
+            if let Ok(dest_uri) = filename_to_uri(&dest_path, None) {
+                dl.set_destination(&dest_uri);
+                *file_slot_dest.borrow_mut() = Some(dest_path.clone());
+                let now = Instant::now();
+                start_decide.set(now);
+                tick_time_decide.set(now);
+                tick_bytes_decide.set(0);
+
+                {
+                    let mut st = st_dest.borrow_mut();
+                    let new_idx = st.downloads_history.len();
+                    st.downloads_history.push(DownloadRecord {
+                        filename: clean_name.clone(),
+                        path: dest_path,
+                        size_text: "0 B".to_string(),
+                        speed_text: "Starting...".to_string(),
+                        status: "Downloading (0%)".to_string(),
+                    });
+                    idx_decide.set(Some(new_idx));
+                }
+
+                prog_dest.set_fraction(0.0);
+                title_dest.set_text(&clean_name);
+                speed_dest.set_text("Starting download...");
+                shelf_dest.set_visible(true);
+                refresh_open_downloads_tabs(&nb_dest, &st_dest);
+            }
+            true
+        });
+
+        let st_prog = state_dl.clone();
+        let nb_prog = nb_dl.clone();
+        let idx_prog = record_index.clone();
+        let prog_update = dl_prog_ref.clone();
+        let speed_update = dl_speed_ref.clone();
+        let tick_time_up = last_tick_time.clone();
+        let tick_bytes_up = last_tick_bytes.clone();
+        let start_up = start_time.clone();
+        let speed_bps_up = last_speed_bps.clone();
+        download.connect_estimated_progress_notify(move |dl| {
+            let p = dl.estimated_progress().clamp(0.0, 1.0);
+            let received = dl.received_data_length();
+            let now = Instant::now();
+            let dt = now.duration_since(tick_time_up.get()).as_secs_f64();
+
+            let mut updated_tick = false;
+            let mut speed_bps = speed_bps_up.get();
+            if dt >= 0.25 {
+                let db = received.saturating_sub(tick_bytes_up.get());
+                let instant_bps = db as f64 / dt;
+                speed_bps = if speed_bps <= 1.0 {
+                    instant_bps
+                } else {
+                    (speed_bps * 0.6) + (instant_bps * 0.4)
+                };
+                speed_bps_up.set(speed_bps);
+                tick_time_up.set(now);
+                tick_bytes_up.set(received);
+                updated_tick = true;
+            } else if speed_bps <= 1.0 {
+                let total_dt = now.duration_since(start_up.get()).as_secs_f64().max(0.1);
+                speed_bps = received as f64 / total_dt;
+                speed_bps_up.set(speed_bps);
+            }
+
+            prog_update.set_fraction(p);
+
+            let speed_str = format_speed(speed_bps);
+            let rec_str = format_bytes(received);
+
+            if p > 0.01 && p < 1.0 {
+                let est_total = (received as f64 / p) as u64;
+                let rem_bytes = est_total.saturating_sub(received);
+                let eta_secs = (rem_bytes as f64 / speed_bps.max(1.0)) as u64;
+                speed_update.set_text(&format!(
+                    "{} — {} / {} ({:.0}%, {}s left)",
+                    speed_str,
+                    rec_str,
+                    format_bytes(est_total),
+                    p * 100.0,
+                    eta_secs
+                ));
+            } else {
+                speed_update.set_text(&format!(
+                    "{} — {} downloaded ({:.0}%)",
+                    speed_str,
+                    rec_str,
+                    p * 100.0
+                ));
+            }
+
+            if updated_tick {
+                if let Some(idx) = idx_prog.get() {
+                    if let Some(rec) = st_prog.borrow_mut().downloads_history.get_mut(idx) {
+                        rec.size_text = rec_str;
+                        rec.speed_text = speed_str;
+                        rec.status = format!("Downloading ({:.0}%)", p * 100.0);
+                    }
+                }
+                refresh_open_downloads_tabs(&nb_prog, &st_prog);
+            }
+        });
+
+        let st_fin = state_dl.clone();
+        let nb_fin = nb_dl.clone();
+        let idx_fin = record_index.clone();
+        let prog_fin = dl_prog_ref.clone();
+        let speed_fin = dl_speed_ref.clone();
+        let start_fin = start_time.clone();
+        download.connect_finished(move |dl| {
+            prog_fin.set_fraction(1.0);
+            let total_bytes = dl.received_data_length();
+            let elapsed = start_fin.get().elapsed().as_secs_f64().max(0.1);
+            let avg_speed = format_speed(total_bytes as f64 / elapsed);
+            let size_str = format_bytes(total_bytes);
+
+            speed_fin.set_text(&format!("Completed — {} (Avg: {})", size_str, avg_speed));
+
+            {
+                let mut st = st_fin.borrow_mut();
+                st.rebuild_extension_cache();
+                if let Some(idx) = idx_fin.get() {
+                    if let Some(rec) = st.downloads_history.get_mut(idx) {
+                        if total_bytes > 0 {
+                            rec.size_text = size_str;
+                        } else if let Ok(meta) = fs::metadata(&rec.path) {
+                            rec.size_text = format_bytes(meta.len());
+                        }
+                        rec.speed_text = format!("Avg: {}", avg_speed);
+                        rec.status = "Complete".to_string();
+                    }
+                }
+                st.save_downloads_to_disk();
+            }
+            crate::extensions::sync_all_tabs_user_content(&nb_fin, &st_fin.borrow());
+            refresh_open_downloads_tabs(&nb_fin, &st_fin);
+        });
+
+        let st_fail = state_dl.clone();
+        let nb_fail = nb_dl.clone();
+        let idx_fail = record_index.clone();
+        let speed_fail = dl_speed_ref.clone();
+        download.connect_failed(move |_, _| {
+            speed_fail.set_text("Download failed or cancelled");
+            if let Some(idx) = idx_fail.get() {
+                if let Some(rec) = st_fail.borrow_mut().downloads_history.get_mut(idx) {
+                    rec.status = "Failed".to_string();
+                }
+            }
+            refresh_open_downloads_tabs(&nb_fail, &st_fail);
+        });
+    });
+
+    download_shelf
+}

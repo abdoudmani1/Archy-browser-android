@@ -1,0 +1,290 @@
+use gtk::prelude::*;
+use gtk::{Box as GtkBox, Button, Notebook};
+use std::cell::RefCell;
+use std::fs;
+use std::rc::Rc;
+use webkit2gtk::{
+    CacheModel, CookieAcceptPolicy, CookieManagerExt, HardwareAccelerationPolicy, Settings,
+    SettingsExt, WebContext, WebContextExt, WebView, WebViewExt,
+};
+
+use crate::state::{
+    BrowserState, LiveRamTelemetry, UA_CHROME_LINUX, UA_FIREFOX_LINUX,
+};
+
+pub fn detect_total_ram_gb() -> u64 {
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                if kb > 0 {
+                    return ((kb + 524_288) / (1024 * 1024)).max(1);
+                }
+            }
+        }
+    }
+    8
+}
+
+pub fn measure_live_ram_telemetry() -> LiveRamTelemetry {
+    let root_pid = std::process::id();
+    let mut root_kb: u64 = 0;
+
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                root_kb = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                break;
+            }
+        }
+    }
+
+    let mut tracked_pids = vec![root_pid];
+    let mut idx = 0;
+    while idx < tracked_pids.len() {
+        let p = tracked_pids[idx];
+        idx += 1;
+        let children_path = format!("/proc/{}/task/{}/children", p, p);
+        if let Ok(children_str) = fs::read_to_string(children_path) {
+            for tok in children_str.split_whitespace() {
+                if let Ok(cpid) = tok.parse::<u32>() {
+                    if !tracked_pids.contains(&cpid) {
+                        tracked_pids.push(cpid);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_kb = root_kb;
+    for &pid in tracked_pids.iter().skip(1) {
+        let status_path = format!("/proc/{}/status", pid);
+        if let Ok(content) = fs::read_to_string(status_path) {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let rss = rest
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("0")
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    total_kb += rss;
+                    break;
+                }
+            }
+        }
+    }
+
+    let children_kb = total_kb.saturating_sub(root_kb);
+
+    let mut mem_total_kb: u64 = 0;
+    let mut mem_avail_kb: u64 = 0;
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                mem_total_kb = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                mem_avail_kb = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0);
+            }
+        }
+    }
+    let sys_total_mb = (mem_total_kb / 1024).max(1);
+    let sys_used_mb = mem_total_kb.saturating_sub(mem_avail_kb) / 1024;
+
+    LiveRamTelemetry {
+        browser_total_mb: (total_kb / 1024).max(1),
+        ui_process_mb: (root_kb / 1024).max(1),
+        webkit_engines_mb: children_kb / 1024,
+        process_count: tracked_pids.len(),
+        sys_used_mb,
+        sys_total_mb,
+    }
+}
+
+pub fn measure_browser_ram_mb() -> u64 {
+    measure_live_ram_telemetry().browser_total_mb
+}
+
+pub fn per_tab_allocation_mb(ram_cap_mb: u64, tab_count: u64) -> u64 {
+    ram_cap_mb / tab_count.max(1)
+}
+
+pub fn apply_state_to_engine(state: &BrowserState, context: &WebContext, settings: &Settings) {
+    let tab_budget_mb = per_tab_allocation_mb(state.ram_cap_mb, state.open_tab_count);
+
+    if state.active_profile_gb <= 4 {
+        context.set_cache_model(CacheModel::DocumentViewer);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_offline_web_application_cache(false);
+
+        if state.enable_webgl {
+            settings.set_enable_webgl(true);
+            settings.set_enable_accelerated_2d_canvas(true);
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+        } else {
+            settings.set_enable_webgl(false);
+            settings.set_enable_accelerated_2d_canvas(false);
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+        }
+    } else if state.active_profile_gb <= 8 {
+        context.set_cache_model(CacheModel::WebBrowser);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_webgl(state.enable_webgl);
+        if state.enable_webgl {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+        } else {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+        }
+    } else {
+        context.set_cache_model(CacheModel::WebBrowser);
+        settings.set_enable_page_cache(true);
+        settings.set_enable_webgl(state.enable_webgl);
+        if state.enable_webgl {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+        } else {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+        }
+    }
+
+    settings.set_media_playback_requires_user_gesture(state.autoplay_requires_gesture);
+    settings.set_zoom_text_only(state.zoom_text_only);
+    settings.set_enable_javascript(state.enable_js);
+    settings.set_enable_smooth_scrolling(state.enable_smooth_scroll);
+    settings.set_enable_webaudio(state.enable_webaudio);
+    settings.set_enable_developer_extras(state.enable_devtools);
+    settings.set_enable_fullscreen(true);
+    settings.set_enable_media_stream(true);
+    settings.set_enable_mediasource(true);
+    settings.set_allow_file_access_from_file_urls(true);
+
+    match state.user_agent_mode.as_str() {
+        "firefox" => settings.set_user_agent(Some(UA_FIREFOX_LINUX)),
+        "chrome" => settings.set_user_agent(Some(UA_CHROME_LINUX)),
+        _ => settings.set_user_agent(Some(UA_CHROME_LINUX)),
+    }
+
+    if let Some(cm) = context.cookie_manager() {
+        if state.block_third_party_cookies {
+            cm.set_accept_policy(CookieAcceptPolicy::NoThirdParty);
+        } else {
+            cm.set_accept_policy(CookieAcceptPolicy::Always);
+        }
+    }
+}
+
+pub fn enforce_tab_and_ram_limits(
+    notebook: &Notebook,
+    new_tab_btn: &Button,
+    state: &Rc<RefCell<BrowserState>>,
+    context: &WebContext,
+    settings: &Settings,
+) -> bool {
+    let tab_count = (notebook.n_pages() as u64).max(1);
+    let live_ram_mb = measure_browser_ram_mb();
+
+    let mut st = state.borrow_mut();
+    st.open_tab_count = tab_count;
+
+    if st.active_profile_gb <= 4 {
+        let cap_mb = st.ram_cap_mb.max(512);
+        let bare_min_mb = st.bare_min_tab_mb.max(150);
+        let next_per_tab = cap_mb / (tab_count + 1);
+        let over_ram_cap = live_ram_mb >= cap_mb;
+        let below_bare_min = next_per_tab < bare_min_mb;
+
+        if over_ram_cap || below_bare_min {
+            new_tab_btn.set_sensitive(false);
+            new_tab_btn.set_label("Remove tab for less RAM");
+            new_tab_btn.set_tooltip_text(Some(&format!(
+                "4GB Mode Cap ({} MB) reached ({} MB bare minimum per tab). Close a tab to free RAM.",
+                cap_mb, bare_min_mb
+            )));
+            false
+        } else {
+            new_tab_btn.set_sensitive(true);
+            new_tab_btn.set_label("+");
+            new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+            true
+        }
+    } else {
+        new_tab_btn.set_sensitive(true);
+        new_tab_btn.set_label("+");
+        new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+        true
+    }
+}
+
+pub fn suspend_background_tabs(
+    notebook: &Notebook,
+    active_page_num: Option<u32>,
+    state: &Rc<RefCell<BrowserState>>,
+) {
+    let n = notebook.n_pages();
+    for i in 0..n {
+        if Some(i) == active_page_num {
+            continue;
+        }
+        if let Some(page_widget) = notebook.nth_page(Some(i)) {
+            if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                for child in page_box.children() {
+                    if let Ok(wv) = child.downcast::<WebView>() {
+                        if let Some(uri) = wv.uri() {
+                            let u = uri.as_str().to_string();
+                            if u.starts_with("http://") || u.starts_with("https://") {
+                                state.borrow_mut().suspended_tabs.insert(i, u);
+                                wv.load_html(
+                                    "<html><body style='background:#11111b;color:#a6adc8;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>Tab suspended (4GB Mode RAM Cap). Click tab to restore.</body></html>",
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn restore_tab_if_suspended(
+    notebook: &Notebook,
+    page_num: u32,
+    state: &Rc<RefCell<BrowserState>>,
+) {
+    let saved_url = state.borrow_mut().suspended_tabs.remove(&page_num);
+    if let Some(url) = saved_url {
+        if let Some(page_widget) = notebook.nth_page(Some(page_num)) {
+            if let Ok(page_box) = page_widget.downcast::<GtkBox>() {
+                for child in page_box.children() {
+                    if let Ok(wv) = child.downcast::<WebView>() {
+                        wv.load_uri(&url);
+                    }
+                }
+            }
+        }
+    }
+}

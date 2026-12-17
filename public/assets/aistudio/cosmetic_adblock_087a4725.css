@@ -1,0 +1,18 @@
+.adbox, .banner_ads, .banner-ads, .adsbox, .textads, .ad-unit, .ad-zone, .ad-space,
+.ad-banner, .ad-container, .ad-wrapper, .ad-slot, .adsbygoogle, .ad-placeholder,
+.ad-placement, .ad-sidebar, .ad-leaderboard, #ad-tester, #ads-banner,
+iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"], iframe[id*="google_ads"],
+.ytp-ad-overlay-container, .ytp-ad-message-container,
+[id^="div-gpt-ad"], ytd-companion-slot-renderer, ytd-display-ad-renderer,
+ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer,
+.sponsor-box, [data-ad-client], [data-ad-slot] {
+    display: none !important;
+    height: 0px !important;
+    min-height: 0px !important;
+    max-height: 0px !important;
+    width: 0px !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    overflow: hidden !important;
+}

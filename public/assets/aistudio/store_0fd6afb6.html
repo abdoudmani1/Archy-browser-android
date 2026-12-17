@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Archy Add-on Store</title>
+    <style>
+        body { background-color: #11111b; color: #cdd6f4; font-family: system-ui, sans-serif; padding: 30px 40px; margin: 0; max-width: 1050px; margin-left: auto; margin-right: auto; }
+        .top-bar { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #313244; padding-bottom: 16px; margin-bottom: 22px; flex-wrap: wrap; gap: 12px; }
+        h1 { color: #89b4fa; margin: 0; font-size: 1.8rem; }
+        .nav-links button { -webkit-appearance: none; appearance: none; background: #313244; color: #cdd6f4 !important; border: 1px solid #45475a; padding: 9px 16px; border-radius: 8px; font-weight: bold; cursor: pointer; margin-left: 8px; }
+        .nav-links button:hover { background: #45475a; }
+        .search-box { display: flex; gap: 10px; margin-bottom: 24px; }
+        .search-box input { flex: 1; background: #1e1e2e; color: #cdd6f4; border: 2px solid #313244; padding: 12px 18px; border-radius: 12px; font-size: 1rem; outline: none; }
+        .search-box input:focus { border-color: #89b4fa; }
+        .search-box button { -webkit-appearance: none; appearance: none; background: #89b4fa; color: #11111b !important; border: none; padding: 12px 24px; border-radius: 12px; font-weight: bold; font-size: 1rem; cursor: pointer; }
+        .categories { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+        .categories button { -webkit-appearance: none; appearance: none; background: #1e1e2e; color: #a6adc8 !important; border: 1px solid #313244; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: bold; }
+        .categories button:hover { border-color: #89b4fa; color: #cdd6f4 !important; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+        .addon-card { background: #1e1e2e; border: 1px solid #313244; border-radius: 14px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between; }
+        .addon-header { display: flex; gap: 14px; align-items: center; margin-bottom: 12px; }
+        .addon-header img { width: 48px; height: 48px; border-radius: 10px; background: #11111b; object-fit: cover; }
+        .addon-title { font-weight: bold; font-size: 1.08rem; color: #cdd6f4; margin: 0 0 4px 0; }
+        .addon-author { font-size: 0.82rem; color: #a6adc8; }
+        .addon-summary { font-size: 0.9rem; color: #bac2de; line-height: 1.4; margin-bottom: 16px; flex: 1; }
+        .addon-footer { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #313244; padding-top: 12px; }
+        .addon-users { font-size: 0.8rem; color: #6c7086; }
+        .install-btn { -webkit-appearance: none; appearance: none; background: #89b4fa; color: #11111b !important; border: none; padding: 8px 16px; border-radius: 8px; font-weight: bold; cursor: pointer; }
+        .installed-btn { -webkit-appearance: none; appearance: none; background: #a6e3a1; color: #11111b !important; border: none; padding: 8px 16px; border-radius: 8px; font-weight: bold; cursor: default; }
+    </style>
+</head>
+<body>
+    <div class="top-bar">
+        <h1>Archy Add-on Store (Firefox Extensions)</h1>
+        <div class="nav-links">
+            <button onclick="document.title='ARCHY_CMD:nav_extensions'">Manage Installed ({{COUNT}})</button>
+            <button onclick="document.title='ARCHY_CMD:nav_settings'">Settings</button>
+        </div>
+    </div>
+
+    {{STATUS_BANNER}}
+
+    <div class="search-box">
+        <input id="q" type="text" placeholder="Search Firefox Add-ons (e.g. uBlock Origin, SponsorBlock, Dark Reader, Vimium)..." onkeydown="if(event.key==='Enter')searchAddons()">
+        <button onclick="searchAddons()">Search Store</button>
+    </div>
+
+    <div class="categories">
+        <button onclick="loadQuery('youtube')">YouTube Enhancers</button>
+        <button onclick="loadQuery('privacy')">Privacy & Content</button>
+        <button onclick="loadQuery('dark mode')">Dark Themes & Readers</button>
+        <button onclick="loadQuery('productivity')">Productivity</button>
+        <button onclick="loadQuery('translate')">Translation</button>
+    </div>
+
+    <div id="status" style="color:#a6adc8;margin-bottom:16px;">Loading featured Firefox extensions...</div>
+    <div id="results" class="grid"></div>
+
+    <script>
+        const installedIds = {{INSTALLED_JS}};
+
+        function getLocalized(obj) {
+            if (!obj) return '';
+            if (typeof obj === 'string') return obj;
+            if (obj['en-US']) return obj['en-US'];
+            const keys = Object.keys(obj);
+            return keys.length > 0 ? obj[keys[0]] : '';
+        }
+
+        function installAddon(btn, slug, xpiUrl) {
+            btn.textContent = 'Installing...';
+            btn.style.background = '#f9e2af';
+            btn.disabled = true;
+            document.title = 'ARCHY_CMD:install_xpi:' + slug + '|' + xpiUrl;
+        }
+
+        function renderAddons(list) {
+            const container = document.getElementById('results');
+            const status = document.getElementById('status');
+            container.innerHTML = '';
+            if (!list || list.length === 0) {
+                status.textContent = 'No matching extensions found.';
+                return;
+            }
+            status.textContent = 'Showing ' + list.length + ' Firefox extensions from addons.mozilla.org:';
+
+            list.forEach(item => {
+                const slug = (item.slug || 'addon').replace(/[^a-zA-Z0-9_-]/g, '_');
+                const title = getLocalized(item.name) || slug;
+                const summary = getLocalized(item.summary) || 'Firefox WebExtension';
+                const icon = item.icon_url || '';
+                const author = (item.authors && item.authors.length > 0) ? item.authors[0].name : 'Firefox Developer';
+                const users = item.average_daily_users ? item.average_daily_users.toLocaleString() + ' users' : '';
+                const xpiUrl = (item.current_version && item.current_version.file && item.current_version.file.url) ? item.current_version.file.url : '';
+
+                if (!xpiUrl) return;
+
+                const isInstalled = installedIds.includes(slug);
+                const card = document.createElement('div');
+                card.className = 'addon-card';
+
+                const header = document.createElement('div');
+                header.className = 'addon-header';
+
+                const img = document.createElement('img');
+                img.src = icon;
+                img.onerror = function() { this.style.display = 'none'; };
+
+                const meta = document.createElement('div');
+                const h3 = document.createElement('div');
+                h3.className = 'addon-title';
+                h3.textContent = title;
+                const auth = document.createElement('div');
+                auth.className = 'addon-author';
+                auth.textContent = 'by ' + author;
+                meta.appendChild(h3);
+                meta.appendChild(auth);
+
+                header.appendChild(img);
+                header.appendChild(meta);
+
+                const desc = document.createElement('div');
+                desc.className = 'addon-summary';
+                desc.textContent = summary;
+
+                const footer = document.createElement('div');
+                footer.className = 'addon-footer';
+
+                const uSpan = document.createElement('span');
+                uSpan.className = 'addon-users';
+                uSpan.textContent = users;
+
+                const btn = document.createElement('button');
+                if (isInstalled) {
+                    btn.className = 'installed-btn';
+                    btn.textContent = 'Installed in Puzzle Menu';
+                } else {
+                    btn.className = 'install-btn';
+                    btn.textContent = 'Install to Archy';
+                    btn.onclick = function() { installAddon(btn, slug, xpiUrl); };
+                }
+
+                footer.appendChild(uSpan);
+                footer.appendChild(btn);
+
+                card.appendChild(header);
+                card.appendChild(desc);
+                card.appendChild(footer);
+                container.appendChild(card);
+            });
+        }
+
+        function fetchAddons(apiUrl) {
+            document.getElementById('status').textContent = 'Fetching from Firefox Add-ons Store...';
+            fetch(apiUrl)
+                .then(r => r.json())
+                .then(data => renderAddons(data.results || []))
+                .catch(err => {
+                    document.getElementById('status').textContent = 'Could not reach addons.mozilla.org API. Check your internet connection.';
+                });
+        }
+
+        function searchAddons() {
+            const q = document.getElementById('q').value.trim();
+            if (!q) return;
+            fetchAddons('https://addons.mozilla.org/api/v5/addons/search/?app=firefox&type=extension&page_size=18&q=' + encodeURIComponent(q));
+        }
+
+        function loadQuery(q) {
+            document.getElementById('q').value = q;
+            searchAddons();
+        }
+
+        fetchAddons('https://addons.mozilla.org/api/v5/addons/search/?app=firefox&type=extension&sort=users&page_size=18');
+    </script>
+</body>
+</html>

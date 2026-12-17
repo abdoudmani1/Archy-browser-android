@@ -1,0 +1,6 @@
+{
+  "name": "Archy Browser",
+  "description": "Lightweight, minimalist Android web browser with built-in Ad-Shield, Catppuccin Mocha theme, and dynamic RAM auto-scaling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
