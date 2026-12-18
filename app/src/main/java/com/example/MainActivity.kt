@@ -289,29 +289,6 @@ fun ArchyBrowserApp(
         )
     }
 
-    if (uiState.isExtensionsMenuOpen) {
-        ExtensionsMenuDialog(
-            activeTab = activeTab,
-            settings = uiState.settings,
-            installedExtensions = uiState.installedExtensions,
-            extServerPort = uiState.extServerPort,
-            totalAdsBlocked = uiState.totalAdsBlocked,
-            isSitePaused = isSitePaused,
-            onDismiss = { viewModel.setExtensionsMenuOpen(false) },
-            onToggleAdShield = viewModel::toggleAdShield,
-            onToggleUniversalDarkMode = viewModel::toggleUniversalDarkMode,
-            onToggleCookieWallSkip = viewModel::toggleCookieWallSkip,
-            onToggleSiteWhitelist = viewModel::toggleSiteWhitelist,
-            onPickElement = viewModel::triggerElementPicker,
-            onToggleExtensionEnabled = viewModel::toggleExtensionEnabled,
-            onOpenExtensionOptions = viewModel::openExtensionOptions,
-            onOpenStore = { viewModel.navigateActiveTab(ArchyInternalUrls.STORE) },
-            onOpenExtensionsManager = { viewModel.navigateActiveTab(ArchyInternalUrls.EXTENSIONS) },
-            onOpenUrlInNewTab = viewModel::openNewTabFromWindow,
-            onBridgeCommand = { cmd -> viewModel.handleWebBridgeCommand(activeTab.id, cmd) },
-        )
-    }
-
     if (uiState.isTabSwitcherOpen) {
         TabSwitcherSheet(
             tabs = uiState.tabs,

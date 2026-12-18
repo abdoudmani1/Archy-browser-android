@@ -341,47 +341,6 @@ fun TopBrowserBar(
                     }
                 }
 
-                // Extensions Puzzle Button
-                Box(contentAlignment = Alignment.Center) {
-                    IconButton(
-                        onClick = onExtensionsClick,
-                        modifier = Modifier.testTag("extensions_menu_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Extension,
-                            contentDescription = stringResource(R.string.cd_extensions),
-                            tint = if (activeTab.url == ArchyInternalUrls.EXTENSIONS ||
-                                activeTab.url == ArchyInternalUrls.STORE
-                            ) {
-                                CatppuccinBlue
-                            } else {
-                                CatppuccinText
-                            },
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    if (extensionCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .offset(x = (-4).dp, y = 5.dp)
-                                .clip(CircleShape)
-                                .background(CatppuccinBlue)
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (extensionCount > 9) "9+" else extensionCount.toString(),
-                                color = CatppuccinCrust,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = JetBrainsMonoFamily,
-                                lineHeight = 10.sp,
-                            )
-                        }
-                    }
-                }
-
                 // Tab Switcher Button showing open tab count
                 IconButton(
                     onClick = onTabSwitcherClick,
