@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/archy_launcher_fg_1797533564135"
+        android:drawable="@drawable/archy_logo"
         android:gravity="center" />
 </layer-list>

@@ -102,7 +102,7 @@ fun StartPageScreen(
                 modifier = Modifier.padding(horizontal = 4.dp),
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.archy_launcher_fg_1797533564135),
+                    painter = painterResource(id = R.drawable.archy_logo),
                     contentDescription = "Archy Browser logo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
